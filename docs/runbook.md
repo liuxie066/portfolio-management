@@ -63,6 +63,25 @@ retried. The partial-write warning remains conservative because a read can fail
 before or after a write; use the receipt's account-specific dry-run command to
 inspect current state before another confirmed write.
 
+### Feishu tenant-token transport retries
+
+Token acquisition retries Requests timeout/connection failures at most twice
+(three attempts total), waiting 0.5 then 1 second. SSL certificate and proxy
+errors, HTTP errors, invalid JSON and credential/business rejections fail without
+retry. Exhaustion still fails the operation; it does not mark a cash-flow scan
+successful. The existing token lock serializes refresh and successful tokens are
+cached, so business throttling retries normally reuse the recovered token. No
+business request is sent when token acquisition exhausts its attempts.
+
+With the default 5-second connect and 30-second read timeout, the nominal
+three-attempt socket budget plus waits is 106.5 seconds (91.5 seconds for three
+read-timeout-only attempts). This is not a hard wall-clock bound: DNS, multiple
+resolved addresses, trickling responses and waiting for the token lock without
+a deadline remain outside that estimate. Deadline calls share one remaining
+budget across locks, attempts and backoff; an unaffordable wait or expired budget
+stops retry, and a late token is not cached. Separate calls or expired tokens can
+start another acquisition; no whole-scan duration guarantee is introduced.
+
 ### Feishu read throttling
 
 GET requests retry HTTP 200/business code `1254290` (`TooManyRequest`) and

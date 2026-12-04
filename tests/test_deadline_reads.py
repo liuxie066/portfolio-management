@@ -160,7 +160,8 @@ def test_token_uses_remaining_budget_and_failure_releases_lock(clock):
         client._get_tenant_token(deadline=104)
     assert caught.value.stage == 'token'
     assert caught.value.__cause__ is cause
-    assert client._deadline_session.post.call_args.kwargs['timeout'].total == 4
+    assert [call.kwargs['timeout'].total for call in
+            client._deadline_session.post.call_args_list] == [4, 3.5, 2.5]
     assert not client._token_lock.locked()
     assert client._tenant_token is None
 
@@ -456,7 +457,9 @@ def test_real_token_timeout_prevents_holdings_request():
 
 
 @pytest.mark.parametrize('token', [False, True])
-def test_real_body_timeout_preserves_stage_and_original_cause(token):
+def test_real_body_timeout_preserves_stage_and_original_cause(token, monkeypatch):
+    # Exercise real body timeouts without spending time on retry backoff.
+    monkeypatch.setattr('src.feishu_client.sleep_with_deadline', Mock())
     with _http_feishu(lambda path: (200, {'code': 0, 'data': {}}, 0), body_delay=0.15) as server:
         client = _client()
         client.BASE_URL = server.url
@@ -468,7 +471,7 @@ def test_real_body_timeout_preserves_stage_and_original_cause(token):
             client.list_records('holdings', deadline=time.monotonic() + 1)
         assert caught.value.stage == ('token' if token else 'holdings_read')
         assert isinstance(caught.value.__cause__, requests.ConnectionError)
-        assert len(server.paths) == 1
+        assert len(server.paths) == (3 if token else 1)
         assert client._tenant_token is None
         assert not client._token_lock.locked()
 
@@ -497,7 +500,7 @@ def test_http_body_timeout_is_not_hidden_as_discovery_warning(tmp_path, scope):
 
 
 @pytest.mark.parametrize('token', [False, True])
-def test_connection_failure_is_not_misclassified_as_timeout(token):
+def test_connection_failure_is_not_misclassified_as_timeout(token, clock):
     client = _client()
     failure = requests.ConnectionError('connection refused')
     if token:
@@ -507,7 +510,7 @@ def test_connection_failure_is_not_misclassified_as_timeout(token):
     else:
         client._deadline_session.request = Mock(side_effect=failure)
     with pytest.raises(requests.ConnectionError) as caught:
-        client.list_records('holdings', deadline=time.monotonic() + 1)
+        client.list_records('holdings', deadline=clock.now + 10)
     assert caught.value is failure
 
 
