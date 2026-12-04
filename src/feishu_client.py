@@ -183,24 +183,35 @@ class FeishuClient:
                 raise ValueError("需要提供 app_id 和 app_secret，请在 config.yaml 或环境变量中配置")
 
             url = f"{self.BASE_URL}/auth/v3/tenant_access_token/internal"
-            try:
-                if deadline is None:
-                    response = requests.post(url, json={
-                        'app_id': self.app_id, 'app_secret': self.app_secret,
-                    }, timeout=self.timeout)
-                else:
-                    response = self._deadline_session.post(url, json={
-                        'app_id': self.app_id, 'app_secret': self.app_secret,
-                    }, timeout=self._bounded_timeout(None, deadline, 'token'), allow_redirects=False)
-                    self._remaining_budget(deadline, 'token')
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
-                # Requests wraps response-body read timeouts in ConnectionError.
-                if deadline is None or not (
-                    isinstance(exc, requests.exceptions.Timeout)
-                    or any(isinstance(arg, ReadTimeoutError) for arg in exc.args)
-                ):
+            # Only retry token transport failures, never business requests/rejections.
+            for attempt in range(3):
+                try:
+                    if deadline is None:
+                        response = requests.post(url, json={
+                            'app_id': self.app_id, 'app_secret': self.app_secret,
+                        }, timeout=self.timeout)
+                    else:
+                        response = self._deadline_session.post(url, json={
+                            'app_id': self.app_id, 'app_secret': self.app_secret,
+                        }, timeout=self._bounded_timeout(None, deadline, 'token'), allow_redirects=False)
+                        self._remaining_budget(deadline, 'token')
+                    break
+                except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
                     raise
-                raise FeishuReadTimeout('token', str(exc)) from exc
+                except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+                    if attempt < 2:
+                        try:
+                            sleep_with_deadline(0.5 * (2 ** attempt), deadline)
+                        except TimeoutError as budget_exc:
+                            raise FeishuReadTimeout('token', str(budget_exc)) from exc
+                        continue
+                    # Requests wraps response-body read timeouts in ConnectionError.
+                    if deadline is None or not (
+                        isinstance(exc, requests.exceptions.Timeout)
+                        or any(isinstance(arg, ReadTimeoutError) for arg in exc.args)
+                    ):
+                        raise
+                    raise FeishuReadTimeout('token', str(exc)) from exc
             response.raise_for_status()
             data = response.json()
 
