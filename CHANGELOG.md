@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.33 - 2026-12-04
+
+- Retry transient Feishu tenant-token network failures with short, bounded backoff so cash-flow scans can recover while preserving deadline budgets and token caching.
+
 ## 0.2.32 - 2026-11-26
 
 - Retry temporarily unready Feishu reads with bounded, deadline-aware backoff so MMF verification can recover without replaying successful writes.
