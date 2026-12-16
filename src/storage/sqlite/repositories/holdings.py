@@ -9,6 +9,10 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 import uuid
 
+from src.domain.broker_policy import (
+    find_account_broker_conflicts,
+    normalize_broker_identity,
+)
 from src.domain.holding_dates import format_holding_date, parse_holding_date
 from src.domain.holding_mutations import (
     AmbiguousHoldingIdentityError,
@@ -41,8 +45,10 @@ from src.models import (
 from src.time_utils import bj_now_naive, remaining_timeout
 
 from ..connection import (
+    NumericDomainError,
     SqliteConnectionManager,
     canonical_decimal_text,
+    decimal_scale,
     is_cash_like_holding,
     parse_strict_decimal,
     utc_now_iso,
@@ -182,6 +188,21 @@ def _row_to_raw_holding_record(row: sqlite3.Row, *, fetched_at: datetime) -> Raw
     )
 
 
+def _project_raw_contract_multiplier(raw: Any) -> Any:
+    """Normalize exact integral multipliers to int without truncating non-integer legacy values."""
+    if raw is None or isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int):
+        return raw
+    try:
+        parsed = parse_strict_decimal(raw, field_name="contract_multiplier")
+    except NumericDomainError:
+        return raw
+    if decimal_scale(parsed) == 0:
+        return int(parsed)
+    return raw
+
+
 def _row_to_decimal_dict(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "record_id": str(row["record_id"]),
@@ -198,9 +219,7 @@ def _row_to_decimal_dict(row: sqlite3.Row) -> dict[str, Any]:
             else None
         ),
         "avg_cost_text": row["avg_cost"],
-        "contract_multiplier": (
-            int(row["contract_multiplier"]) if row["contract_multiplier"] is not None else None
-        ),
+        "contract_multiplier": _project_raw_contract_multiplier(row["contract_multiplier"]),
         "currency": str(row["currency"]),
         "asset_class": row["asset_class"],
         "industry": row["industry"],
@@ -1808,6 +1827,23 @@ class SqliteHoldingsRepository:
                     """,
                     (account, broker, asset_id),
                 ).fetchone()
+                account_broker_rows = conn.execute(
+                    "SELECT DISTINCT broker FROM holdings WHERE account = ?",
+                    (account,),
+                ).fetchall()
+                existing_account_brokers = [
+                    str(r["broker"]) for r in account_broker_rows if r["broker"] and str(r["broker"]).strip()
+                ]
+                broker_conflicts = find_account_broker_conflicts(
+                    normalize_broker_identity(broker),
+                    existing_account_brokers,
+                )
+                if broker_conflicts:
+                    raise HoldingMutationConflictError(
+                        f"cash effect broker {broker!r} conflicts with existing holding broker(s) "
+                        f"in account {account!r}: "
+                        + ", ".join(item["existing_broker"] for item in broker_conflicts)
+                    )
 
                 if exists:
                     expected_rid = pre_info["record_id"]

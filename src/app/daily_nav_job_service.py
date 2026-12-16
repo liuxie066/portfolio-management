@@ -93,7 +93,13 @@ class DailyNavJobService:
             valuation_evidence_store=self._valuation_evidence_store_instance,
         )
 
-    def _resolve_accounts(self, accounts: Any = None, account: Optional[str] = None) -> Dict[str, Any]:
+    def _resolve_accounts(
+        self,
+        accounts: Any = None,
+        account: Optional[str] = None,
+        *,
+        include_disabled_accounts: bool = False,
+    ) -> Dict[str, Any]:
         raw_accounts = accounts if accounts is not None else account
         target_accounts = normalize_accounts(raw_accounts)
         if target_accounts is not None:
@@ -102,7 +108,11 @@ class DailyNavJobService:
         discovery = AccountService(
             storage=self.storage,
             default_account=self.default_account,
-        ).list_nav_accounts(include_default=False, strict_raw=True)
+        ).list_nav_accounts(
+            include_default=False,
+            strict_raw=True,
+            include_disabled=include_disabled_accounts,
+        )
         if not discovery.get("success"):
             return discovery
         return {
@@ -110,7 +120,39 @@ class DailyNavJobService:
             "accounts": discovery.get("accounts") or [],
             "source": "holdings",
             "discovery": discovery,
+            **(
+                {"excluded_accounts": discovery["excluded_accounts"]}
+                if discovery.get("excluded_accounts")
+                else {}
+            ),
         }
+
+    def _disabled_account_item(
+        self,
+        account: str,
+        nav_date: date,
+    ) -> Optional[Dict[str, Any]]:
+        if getattr(self.storage, "backend_name", None) != "sqlite":
+            return None
+        accounts_repo = getattr(self.storage, "accounts", None)
+        if accounts_repo is None or not callable(getattr(accounts_repo, "get_account", None)):
+            return None
+        meta = accounts_repo.get_account(account)
+        if meta is None:
+            return None
+        status = str(meta.get("status") or "active")
+        nav_enabled = bool(meta.get("nav_enabled", True))
+        if status == "archived" or not nav_enabled:
+            return {
+                "status": "skipped_account_disabled",
+                "success": True,
+                "account": account,
+                "date": nav_date.isoformat(),
+                "account_status": status,
+                "nav_enabled": nav_enabled,
+                "reason": "archived" if status == "archived" else "nav_disabled",
+            }
+        return None
 
     def _audit_duplicates(self, account: str) -> Optional[Dict[str, Any]]:
         audit = getattr(self.storage, "audit_nav_history_duplicates", None)
@@ -318,6 +360,7 @@ class DailyNavJobService:
         sync_futu_cash_mmf: bool = False,
         sync_futu_dry_run: Optional[bool] = None,
         force_non_business_day: bool = False,
+        include_disabled_accounts: bool = False,
         run_id: Optional[str] = None,
         valuation_ref: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -403,7 +446,11 @@ class DailyNavJobService:
                 "summary": {"skipped_non_business_day": 1},
             }
 
-        account_result = self._resolve_accounts(accounts=accounts, account=account)
+        account_result = self._resolve_accounts(
+            accounts=accounts,
+            account=account,
+            include_disabled_accounts=include_disabled_accounts,
+        )
         if not account_result.get("success"):
             return {
                 "success": False,
@@ -414,9 +461,10 @@ class DailyNavJobService:
                 "account_result": account_result,
             }
 
+        excluded_accounts = list(account_result.get("excluded_accounts") or ())
         target_accounts = account_result.get("accounts") or []
         if not target_accounts:
-            return {
+            payload = {
                 "success": True,
                 "status": "skipped_no_accounts",
                 "date": resolved_nav_date.isoformat(),
@@ -429,10 +477,21 @@ class DailyNavJobService:
                 "items": [],
                 "summary": {"skipped_no_accounts": 1},
             }
+            if excluded_accounts:
+                payload["excluded_accounts"] = excluded_accounts
+            return payload
 
         items_by_account: Dict[str, Dict[str, Any]] = {}
         ready_accounts: list[str] = []
         for target_account in target_accounts:
+            if not include_disabled_accounts:
+                disabled_item = self._disabled_account_item(
+                    target_account,
+                    resolved_nav_date,
+                )
+                if disabled_item is not None:
+                    items_by_account[target_account] = disabled_item
+                    continue
             precheck = self._precheck_account(
                 target_account=target_account,
                 resolved_nav_date=resolved_nav_date,
@@ -515,7 +574,7 @@ class DailyNavJobService:
         else:
             status = "failed" if len(items) == 1 else "partial"
 
-        return {
+        payload = {
             "success": not has_blocker,
             "status": status,
             "date": resolved_nav_date.isoformat(),
@@ -530,3 +589,6 @@ class DailyNavJobService:
             "pricing_summary": run_quote_pool.summary(),
             "global_holdings_preflight": global_preflight,
         }
+        if excluded_accounts:
+            payload["excluded_accounts"] = excluded_accounts
+        return payload

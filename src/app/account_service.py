@@ -186,11 +186,41 @@ class AccountService:
                 raise
             warnings.append({"source": "holdings", "error": str(e)})
 
+    def _filter_disabled_nav_accounts(
+        self,
+        accounts: set[str],
+    ) -> tuple[list[str], list[Dict[str, Any]]]:
+        """Exclude archived or nav_enabled=0 accounts registered in SQLite accounts table."""
+        if getattr(self.storage, "backend_name", None) != "sqlite":
+            return sorted(accounts), []
+        accounts_repo = getattr(self.storage, "accounts", None)
+        if accounts_repo is None or not callable(getattr(accounts_repo, "list_accounts", None)):
+            return sorted(accounts), []
+        registered = {
+            str(row["account_id"]): row
+            for row in accounts_repo.list_accounts(include_archived=True)
+        }
+        eligible: list[str] = []
+        excluded: list[Dict[str, Any]] = []
+        for acc_id in sorted(accounts):
+            meta = registered.get(acc_id)
+            if meta is not None and (meta.get("status") == "archived" or not bool(meta.get("nav_enabled", True))):
+                excluded.append({
+                    "account_id": acc_id,
+                    "status": str(meta.get("status") or "active"),
+                    "nav_enabled": bool(meta.get("nav_enabled", True)),
+                    "reason": "archived" if meta.get("status") == "archived" else "nav_disabled",
+                })
+                continue
+            eligible.append(acc_id)
+        return eligible, excluded
+
     def list_nav_accounts(
         self,
         *,
         include_default: bool = False,
         strict_raw: bool = False,
+        include_disabled: bool = False,
     ) -> Dict[str, Any]:
         """List accounts that should participate in daily NAV jobs.
 
@@ -242,13 +272,20 @@ class AccountService:
                     accounts.update(record_accounts)
             if include_default and self.default_account:
                 accounts.add(self.default_account)
-            return {
+            if include_disabled:
+                eligible, excluded = sorted(accounts), []
+            else:
+                eligible, excluded = self._filter_disabled_nav_accounts(accounts)
+            result = {
                 "success": True,
                 "default_account": self.default_account,
-                "accounts": sorted(accounts),
-                "count": len(accounts),
+                "accounts": eligible,
+                "count": len(eligible),
                 "source": "holdings_raw",
             }
+            if excluded:
+                result["excluded_accounts"] = excluded
+            return result
 
         try:
             get_holdings_fn = getattr(self.storage, "get_holdings")
@@ -272,13 +309,19 @@ class AccountService:
         if include_default and self.default_account:
             accounts.add(self.default_account)
 
+        if include_disabled:
+            eligible, excluded = sorted(accounts), []
+        else:
+            eligible, excluded = self._filter_disabled_nav_accounts(accounts)
         result = {
             "success": True,
             "default_account": self.default_account,
-            "accounts": sorted(accounts),
-            "count": len(accounts),
+            "accounts": eligible,
+            "count": len(eligible),
             "source": "holdings",
         }
+        if excluded:
+            result["excluded_accounts"] = excluded
         if warnings:
             result["warnings"] = warnings
         return result

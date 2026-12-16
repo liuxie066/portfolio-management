@@ -90,6 +90,7 @@ class DailyNavJobRequest(BaseModel):
     sync_futu_cash_mmf: bool = False
     sync_futu_dry_run: Optional[bool] = None
     force_non_business_day: bool = False
+    include_disabled_accounts: Optional[bool] = None
     run_id: Optional[str] = None
     valuation_ref: Optional[str] = None
 

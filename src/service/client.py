@@ -333,6 +333,7 @@ class PortfolioServiceClient:
         sync_futu_cash_mmf: bool = False,
         sync_futu_dry_run: Optional[bool] = None,
         force_non_business_day: bool = False,
+        include_disabled_accounts: bool = False,
         run_id: Optional[str] = None,
         valuation_ref: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -345,6 +346,8 @@ class PortfolioServiceClient:
             "sync_futu_cash_mmf": sync_futu_cash_mmf,
             "force_non_business_day": force_non_business_day,
         }
+        if include_disabled_accounts:
+            body["include_disabled_accounts"] = True
         if sync_futu_dry_run is not None:
             body["sync_futu_dry_run"] = sync_futu_dry_run
         optional = {

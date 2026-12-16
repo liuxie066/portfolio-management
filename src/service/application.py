@@ -1223,6 +1223,7 @@ class PortfolioService:
         sync_futu_cash_mmf: bool = False,
         sync_futu_dry_run: Optional[bool] = None,
         force_non_business_day: bool = False,
+        include_disabled_accounts: bool = False,
         run_id: Optional[str] = None,
         valuation_ref: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -1249,6 +1250,7 @@ class PortfolioService:
                 sync_futu_cash_mmf=sync_futu_cash_mmf,
                 sync_futu_dry_run=sync_futu_dry_run,
                 force_non_business_day=force_non_business_day,
+                include_disabled_accounts=include_disabled_accounts,
                 run_id=resolved_run_id,
                 valuation_ref=valuation_ref,
             )
@@ -1338,3 +1340,55 @@ class PortfolioService:
                 "immediate_retry_suppressed": True,
             }
         return result
+
+    # ========== PR-4 Service Boundaries (Accounts/Groups, Manual Holdings, Cash Flow API, Sync Gaps) ==========
+
+    def account_group_service(self, **kwargs: Any):
+        from src.app.account_group_service import AccountGroupService
+        from src.price_fetcher import PriceFetcher
+
+        if "price_fetcher" in kwargs:
+            fetcher = kwargs.pop("price_fetcher")
+        elif self._price_fetcher is not None:
+            fetcher = self._price_fetcher
+        else:
+            fetcher = PriceFetcher(storage=self.storage, cache_writes=False)
+        return AccountGroupService(
+            storage=self.storage,
+            price_fetcher=fetcher,
+            **kwargs,
+        )
+
+    def manual_holding_service(self, **kwargs: Any):
+        from src.app.manual_holding_service import ManualHoldingService
+
+        return ManualHoldingService(storage=self.storage, **kwargs)
+
+    def cash_flow_api_service(self, **kwargs: Any):
+        from src.app.cash_flow_api_service import CashFlowApiService
+
+        return CashFlowApiService(
+            storage=self.storage,
+            operation_store=kwargs.pop("operation_store", self._operation_state_store),
+            **kwargs,
+        )
+
+    def sync_status_service(self, **kwargs: Any):
+        from src.app.sync_status_service import SyncStatusService
+
+        return SyncStatusService(
+            storage=self.storage,
+            operation_store=kwargs.pop("operation_store", self._operation_state_store),
+            **kwargs,
+        )
+
+    def get_sync_and_gaps(
+        self,
+        *,
+        accounts: Optional[list[str]] = None,
+        run_date: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        return self.sync_status_service().get_status(
+            accounts=accounts,
+            run_date=run_date,
+        )
