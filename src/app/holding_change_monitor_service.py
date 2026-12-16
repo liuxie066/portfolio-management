@@ -12,6 +12,7 @@ from typing import Any
 from src import config
 from src.domain.holding_changes import POLICY_VERSION, observe
 from src.process_lock import holdings_observation_lock_key, process_lock
+from src.storage import require_feishu_backend
 
 from ._json import canonical_json
 from .holding_change_receipt import receipts
@@ -54,6 +55,7 @@ class MonitorSettings:
 class HoldingChangeMonitorService:
     def __init__(self, *, storage: Any = None, store: Any = None, settings: MonitorSettings | None = None,
                  target: tuple[str, str] | None = None, db_path=None, dispatcher: Any = None):
+        require_feishu_backend("holdings change monitor")
         self.storage = storage
         self._store = store
         self.settings = settings or MonitorSettings.from_config()

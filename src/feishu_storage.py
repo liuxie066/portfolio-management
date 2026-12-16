@@ -33,6 +33,13 @@ from .feishu._cash_flow_mixin import CashFlowMixin
 from .feishu._holdings_mixin import HoldingsMixin
 from .feishu._snapshots_mixin import SnapshotsMixin
 from .feishu._nav_mixin import NavMixin
+from .storage.protocol import (
+    AccountSourcesDiscovery,
+    StorageBackendName,
+    UnsupportedStorageOperationError,
+    iter_account_values,
+)
+from .time_utils import remaining_timeout
 
 
 _LOCAL_PRICE_CACHE_NUMBER_FIELDS = frozenset({
@@ -113,6 +120,8 @@ class FeishuStorage(
 ):
     """飞书多维表存储层 (带内存缓存优化)"""
 
+    backend_name: StorageBackendName = "feishu"
+    supports_atomic_nav_snapshot = False
     FEISHU_DATE_TZ = timezone(timedelta(hours=8))
     MONEY_QUANT = Decimal('0.01')
     NAV_QUANT = Decimal('0.000001')
@@ -174,6 +183,75 @@ class FeishuStorage(
         self._cash_flow_agg_mem_cache: Dict[str, Dict[str, Any]] = {}
 
         self._load_persistent_holdings_index()
+
+    @property
+    def accounts(self) -> Any:
+        raise UnsupportedStorageOperationError(
+            "FeishuStorage does not support SQLite accounts registry",
+            code="UNSUPPORTED_STORAGE_OPERATION",
+        )
+
+    @property
+    def groups(self) -> Any:
+        raise UnsupportedStorageOperationError(
+            "FeishuStorage does not support SQLite account_groups registry",
+            code="UNSUPPORTED_STORAGE_OPERATION",
+        )
+
+    def list_account_sources(
+        self,
+        *,
+        deadline: float | None = None,
+    ) -> AccountSourcesDiscovery:
+        """Discover accounts across Feishu holdings, transactions, cash_flow, and nav_history."""
+        sources: Dict[str, list[str]] = {}
+        warnings: list[Dict[str, str]] = []
+        read_kwargs: Dict[str, Any] = {"deadline": deadline} if deadline is not None else {}
+
+        try:
+            remaining_timeout(deadline, float("inf"))
+            if deadline is not None:
+                holdings = self.get_holdings(account=None, include_empty=True, deadline=deadline)
+            else:
+                holdings = self.get_holdings(account=None, include_empty=True)
+            remaining_timeout(deadline, float("inf"))
+            sources["holdings"] = sorted(
+                {
+                    str(account).strip()
+                    for holding in (holdings or [])
+                    for account in iter_account_values(getattr(holding, "account", None))
+                    if str(account).strip()
+                }
+            )
+        except Exception as exc:
+            if deadline is not None and isinstance(exc, TimeoutError):
+                raise
+            warnings.append({"source": "holdings", "error": str(exc)})
+
+        list_records = getattr(self.client, "list_records", None)
+        if callable(list_records):
+            for table in ("transactions", "cash_flow", "nav_history"):
+                try:
+                    remaining_timeout(deadline, float("inf"))
+                    records = list_records(table, field_names=["account"], **read_kwargs)
+                    remaining_timeout(deadline, float("inf"))
+                    table_accounts: set[str] = set()
+                    for record in records or []:
+                        raw_fields = record.get("fields") or {}
+                        try:
+                            fields = self._from_feishu_fields(raw_fields, table)
+                        except Exception:
+                            fields = raw_fields
+                        for account in iter_account_values(fields.get("account")):
+                            if account:
+                                table_accounts.add(account)
+                    sources[table] = sorted(table_accounts)
+                except Exception as exc:
+                    if deadline is not None and isinstance(exc, TimeoutError):
+                        raise
+                    warnings.append({"source": table, "error": str(exc)})
+
+        return AccountSourcesDiscovery(sources=sources, warnings=warnings)
 
     # ========== 字段转换工具（所有 mixin 共用） ==========
 

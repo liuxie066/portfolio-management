@@ -140,5 +140,12 @@ class CashFlowMixin:
     def _dict_to_cash_flow(self, data: Dict[str, Any]) -> CashFlow:
         return self.cash_flow._dict_to_cash_flow(data)
 
+    def audit_cash_flow_duplicates(
+        self,
+        *,
+        account: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return self.cash_flow.audit_cash_flow_duplicates(account=account)
+
     def delete_cash_flow_by_record_id(self, record_id: str) -> bool:
         return self.cash_flow.delete_cash_flow_by_record_id(record_id)

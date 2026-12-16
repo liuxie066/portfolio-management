@@ -31,19 +31,32 @@ def holdings_observation_lock_key(file_token: str, table_id: str) -> str:
     return f"holdings-observation:{target[0]}:{target[1]}"
 
 
+def sqlite_holdings_observation_lock_key(db_path: Path | str) -> str:
+    """Coordinate every holdings observation targeting the same SQLite database."""
+    raw = str(db_path or "").strip()
+    if not raw:
+        raise ValueError("sqlite holdings observation lock requires db_path")
+    resolved = str(Path(raw).expanduser().resolve())
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()
+    return f"holdings-observation:sqlite:{digest}"
+
+
 @contextmanager
 def holdings_observation_lock(
     *, data_dir: Path | None = None, lock_factory=None,
 ) -> Iterator[None]:
-    """Resolve the local table configuration and lock before reading holdings."""
-    try:
-        file_token, table_id = config.get_feishu_table_ref("holdings")
-        key = holdings_observation_lock_key(file_token, table_id)
-    except ValueError:
-        if config.get("feishu.tables.holdings"):
-            raise
-        # Offline/fake-storage callers have no remote target to coordinate.
-        key = "holdings-observation:local-unconfigured"
+    """Resolve the active backend target and lock before reading holdings."""
+    if config.get_storage_backend() == "sqlite":
+        key = sqlite_holdings_observation_lock_key(config.get_sqlite_db_path())
+    else:
+        try:
+            file_token, table_id = config.get_feishu_table_ref("holdings")
+            key = holdings_observation_lock_key(file_token, table_id)
+        except ValueError:
+            if config.get("feishu.tables.holdings"):
+                raise
+            # Offline/fake-storage callers have no remote target to coordinate.
+            key = "holdings-observation:local-unconfigured"
     factory = lock_factory or process_lock
     with factory(key, **({"data_dir": data_dir} if data_dir is not None else {})):
         yield

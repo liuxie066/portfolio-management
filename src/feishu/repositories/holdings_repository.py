@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 import json
 from math import isfinite
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from ...domain.holding_dates import format_holding_date, parse_holding_date
 from ...domain.holding_mutations import (
@@ -377,6 +377,13 @@ class HoldingsRepository:
             'loaded': len(converted),
             'source': 'feishu',
         }
+
+    def convert_raw_holdings(
+        self,
+        records: Sequence[RawHoldingRecord],
+    ) -> List[Holding]:
+        """Public protocol method converting raw holdings with full identity checks."""
+        return self._convert_raw_holdings(list(records))
 
     def _convert_raw_holdings(
         self,

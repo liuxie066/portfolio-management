@@ -104,9 +104,9 @@ class PortfolioService:
                 except TypeError:
                     self._storage = self._storage_factory()
             else:
-                from src.feishu_storage import FeishuStorage
+                from src.storage import create_storage
 
-                self._storage = FeishuStorage()
+                self._storage = create_storage()
         return self._storage
 
     @property
@@ -288,6 +288,15 @@ class PortfolioService:
                     "success": False, "error_code": "PM_SERVICE_UNAVAILABLE",
                     "error": f"account discovery unavailable: {exc}",
                 }
+            if account_result.get("success") is False:
+                return {
+                    "success": False,
+                    "error_code": "PM_SERVICE_UNAVAILABLE",
+                    "error": (
+                        account_result.get("error")
+                        or f"account discovery unavailable: {account_result.get('warnings')}"
+                    ),
+                }
             available_accounts = {
                 str(item or "").strip().lower()
                 for item in (account_result.get("accounts") or [])
@@ -341,9 +350,10 @@ class PortfolioService:
 
                     raw_records = list(self.storage.get_raw_holdings(account=account, deadline=request_deadline))
                     remaining_timeout(request_deadline, float('inf'))
+                    expected_source = str(getattr(self.storage, "backend_name", "feishu") or "feishu").strip()
                     read_at = raw_records[0].fetched_at if raw_records else datetime.now(timezone.utc)
                     if _utc_time(read_at) is None or any(
-                        record.fetched_at != read_at or record.source != "feishu"
+                        record.fetched_at != read_at or record.source != expected_source
                         for record in raw_records
                     ):
                         raise ValueError("holdings source read provenance is incomplete")
@@ -380,7 +390,7 @@ class PortfolioService:
                             counts["excluded_unknown_broker"] += 1
                         else:
                             selected.append(record)
-                    account_holdings = list(self.storage._convert_raw_holdings(selected))
+                    account_holdings = list(self.storage.convert_raw_holdings(selected))
                     if len(account_holdings) != len(selected):
                         raise ValueError("holdings conversion lost source rows")
                     included_source[account] = {}
@@ -409,7 +419,7 @@ class PortfolioService:
                     counts["included"] = len(account_holdings)
                     filter_counts[account] = counts
                     broker_inventory[account] = {
-                        "source": "feishu",
+                        "source": expected_source,
                         "source_rows": len(raw_records),
                         "read_at_utc": read_at.isoformat(),
                         "brokers": [
@@ -850,6 +860,7 @@ class PortfolioService:
         confirm: bool = False,
         allow_empty_stock_snapshot: bool = False,
     ) -> Dict[str, Any]:
+        from src import config
         from src.app.futu_sync_receipt_service import FutuSyncReceiptService
 
         result = self._run_futu_holdings_sync(
@@ -858,6 +869,34 @@ class PortfolioService:
             confirm=confirm,
             allow_empty_stock_snapshot=allow_empty_stock_snapshot,
         )
+        if bool(result.get("dry_run", True)):
+            result["receipt"] = {
+                "success": True,
+                "status": "skipped",
+                "channel": "feishu",
+                "bot": "刘看山",
+                "reason": "dry_run",
+            }
+            return result
+        try:
+            notifications_enabled = config.feishu_notifications_enabled()
+        except ValueError as exc:
+            result["receipt"] = {
+                "success": False,
+                "status": "failed",
+                "delivery_state": "failed",
+                "channel": "feishu",
+                "error": str(exc),
+            }
+            return result
+        if not notifications_enabled:
+            result["receipt"] = {
+                "success": True,
+                "status": "skipped",
+                "channel": "feishu",
+                "reason": "notifications_disabled",
+            }
+            return result
         receipt_service = self._futu_receipt_service or FutuSyncReceiptService()
         result["receipt"] = receipt_service.send(result)
         return result
@@ -1245,10 +1284,37 @@ class PortfolioService:
         result.setdefault("dry_run", dry_run)
         result.setdefault("confirm", confirm)
         result.setdefault("run_id", resolved_run_id)
-        receipt_sender = self._nav_receipt_service or NavHistoryReceiptService()
         if bool(result.get("dry_run", True)):
-            result["receipt"] = receipt_sender.send(result)
+            result["receipt"] = {
+                "success": True,
+                "status": "skipped",
+                "channel": "feishu",
+                "bot": "刘看山",
+                "reason": "dry_run",
+            }
             return result
+        from src import config
+
+        try:
+            notifications_enabled = config.feishu_notifications_enabled()
+        except ValueError as exc:
+            result["receipt"] = {
+                "success": False,
+                "status": "failed",
+                "delivery_state": "failed",
+                "channel": "feishu",
+                "error": str(exc),
+            }
+            return result
+        if not notifications_enabled:
+            result["receipt"] = {
+                "success": True,
+                "status": "skipped",
+                "channel": "feishu",
+                "reason": "notifications_disabled",
+            }
+            return result
+        receipt_sender = self._nav_receipt_service or NavHistoryReceiptService()
         try:
             result["receipt"] = NavReceiptOutboxService(
                 store=self._operation_state_store,

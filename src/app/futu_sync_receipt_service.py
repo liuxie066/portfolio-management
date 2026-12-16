@@ -21,20 +21,24 @@ class FutuSyncReceiptService:
         open_id: Optional[str] = None,
         client_factory: Callable[..., Any] = FeishuClient,
     ):
+        try:
+            notifications_enabled = config.feishu_notifications_enabled()
+        except ValueError:
+            notifications_enabled = False
         self.app_id = (
             app_id
             if app_id is not None
-            else config.get("feishu.agent.app_id")
+            else (config.get("feishu.agent.app_id") if notifications_enabled else None)
         )
         self.app_secret = (
             app_secret
             if app_secret is not None
-            else config.get("feishu.agent.app_secret")
+            else (config.get("feishu.agent.app_secret") if notifications_enabled else None)
         )
         self.open_id = (
             open_id
             if open_id is not None
-            else config.get("feishu.agent.open_id")
+            else (config.get("feishu.agent.open_id") if notifications_enabled else None)
         )
         self.client_factory = client_factory
 
@@ -47,6 +51,25 @@ class FutuSyncReceiptService:
                 "bot": "刘看山",
                 "reason": "dry_run",
             }
+        try:
+            notifications_enabled = config.feishu_notifications_enabled()
+        except ValueError as exc:
+            return {
+                "success": False,
+                "status": "failed",
+                "delivery_state": "failed",
+                "channel": "feishu",
+                "bot": "刘看山",
+                "error": str(exc),
+            }
+        if not notifications_enabled:
+            return {
+                "success": True,
+                "status": "skipped",
+                "channel": "feishu",
+                "bot": "刘看山",
+                "reason": "notifications_disabled",
+            }
 
         missing = [
             key
@@ -55,7 +78,7 @@ class FutuSyncReceiptService:
                 ("feishu.agent.app_secret", self.app_secret),
                 ("feishu.agent.open_id", self.open_id),
             )
-            if not str(value or "").strip()
+            if not config.is_non_blank_str(value)
         ]
         if missing:
             return {

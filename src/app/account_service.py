@@ -4,30 +4,11 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
+from src.storage.protocol import (
+    iter_account_values,
+    validate_account_sources_discovery,
+)
 from src.time_utils import bj_now_naive, remaining_timeout
-
-
-def iter_account_values(value: Any) -> Iterable[str]:
-    if value is None:
-        return
-    if isinstance(value, str):
-        account = value.strip()
-        if account:
-            yield account
-        return
-    if isinstance(value, (list, tuple, set)):
-        for item in value:
-            yield from iter_account_values(item)
-        return
-    if isinstance(value, dict):
-        for key in ("text", "name", "value"):
-            if key in value:
-                yield from iter_account_values(value.get(key))
-        return
-
-    account = str(value).strip()
-    if account:
-        yield account
 
 
 def normalize_accounts(accounts: Any) -> Optional[List[str]]:
@@ -112,18 +93,82 @@ class AccountService:
     def list_accounts(self, *, include_default: bool = True, deadline: float | None = None) -> Dict[str, Any]:
         accounts = set()
         sources: Dict[str, List[str]] = {}
-        warnings = []
-        read_kwargs = {'deadline': deadline} if deadline is not None else {}
+        warnings: List[Dict[str, str]] = []
 
         def remember(source: str, account_values: Iterable[str]) -> None:
+            if isinstance(account_values, (str, bytes, bytearray)):
+                raise TypeError(
+                    f"account_values for source {source!r} must be a collection of account strings, "
+                    f"not {type(account_values).__name__}"
+                )
             source_accounts = set()
             for account in account_values:
                 if not account:
                     continue
-                accounts.add(account)
-                source_accounts.add(account)
+                if not isinstance(account, str):
+                    raise TypeError(
+                        f"account entry for source {source!r} must be a string, "
+                        f"got {type(account).__name__}"
+                    )
+                normalized = account.strip()
+                if not normalized:
+                    continue
+                accounts.add(normalized)
+                source_accounts.add(normalized)
             sources[source] = sorted(source_accounts)
 
+        list_sources_fn = getattr(self.storage, "list_account_sources", None)
+        if callable(list_sources_fn):
+            remaining_timeout(deadline, float("inf"))
+            discovery = list_sources_fn(deadline=deadline)
+            remaining_timeout(deadline, float("inf"))
+            try:
+                validated_sources, validated_warnings = validate_account_sources_discovery(discovery)
+            except ValueError as exc:
+                error = str(exc)
+                return {
+                    "success": False,
+                    "error_code": "PM_SERVICE_UNAVAILABLE",
+                    "error": error,
+                    "default_account": self.default_account,
+                    "accounts": [],
+                    "count": 0,
+                    "sources": {},
+                    "warnings": [{"source": "account_discovery", "error": error}],
+                }
+            for source_name, source_accounts in validated_sources.items():
+                remember(source_name, source_accounts)
+            warnings.extend(validated_warnings)
+        else:
+            self._discover_holdings_only(
+                remember=remember,
+                warnings=warnings,
+                deadline=deadline,
+            )
+
+        remaining_timeout(deadline, float('inf'))
+        if include_default and self.default_account:
+            accounts.add(self.default_account)
+
+        result = {
+            "success": True,
+            "default_account": self.default_account,
+            "accounts": sorted(accounts),
+            "count": len(accounts),
+            "sources": sources,
+        }
+        if warnings:
+            result["warnings"] = warnings
+        return result
+
+    def _discover_holdings_only(
+        self,
+        *,
+        remember: Callable[[str, Iterable[str]], None],
+        warnings: List[Dict[str, str]],
+        deadline: float | None = None,
+    ) -> None:
+        """Minimal holdings-only discovery for storages without list_account_sources."""
         try:
             remaining_timeout(deadline, float('inf'))
             get_holdings_fn = getattr(self.storage, "get_holdings")
@@ -140,46 +185,6 @@ class AccountService:
             if deadline is not None and isinstance(e, TimeoutError):
                 raise
             warnings.append({"source": "holdings", "error": str(e)})
-
-        client = getattr(self.storage, "client", None)
-        list_records = getattr(client, "list_records", None)
-        if callable(list_records):
-            for table in ("transactions", "cash_flow", "nav_history"):
-                try:
-                    remaining_timeout(deadline, float('inf'))
-                    records = list_records(table, field_names=["account"], **read_kwargs)
-                    remaining_timeout(deadline, float('inf'))
-                    values = []
-                    for record in records or []:
-                        raw_fields = record.get("fields") or {}
-                        fields = raw_fields
-                        convert_fields = getattr(self.storage, "_from_feishu_fields", None)
-                        if callable(convert_fields):
-                            try:
-                                fields = convert_fields(raw_fields, table)
-                            except Exception:
-                                fields = raw_fields
-                        values.extend(iter_account_values(fields.get("account")))
-                    remember(table, values)
-                except Exception as e:
-                    if deadline is not None and isinstance(e, TimeoutError):
-                        raise
-                    warnings.append({"source": table, "error": str(e)})
-
-        remaining_timeout(deadline, float('inf'))
-        if include_default and self.default_account:
-            accounts.add(self.default_account)
-
-        result = {
-            "success": True,
-            "default_account": self.default_account,
-            "accounts": sorted(accounts),
-            "count": len(accounts),
-            "sources": sources,
-        }
-        if warnings:
-            result["warnings"] = warnings
-        return result
 
     def list_nav_accounts(
         self,

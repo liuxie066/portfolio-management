@@ -22,6 +22,7 @@ from src.feishu.contracts import (  # noqa: E402
     compare_live_schema,
 )
 from src.feishu_client import FeishuClient  # noqa: E402
+from src.storage import require_feishu_backend  # noqa: E402
 
 
 DOCS_SCHEMA = REPO_ROOT / "docs" / "schema.md"
@@ -120,6 +121,7 @@ def migrate_cash_flow_effect_fields(
     client: Any = None,
 ) -> dict[str, Any]:
     """Create only missing fields; incompatible existing fields always block."""
+    require_feishu_backend("Feishu Bitable schema migration")
     if apply and not confirm:
         raise ValueError("cash-flow-effects apply requires confirm=True")
     client = client or FeishuClient()
@@ -256,6 +258,7 @@ def _list_live_fields(
 
 def run_schema_check(strict: bool = False) -> dict[str, Any]:
     """Read live field metadata and compare configured tables with the registry."""
+    require_feishu_backend("Feishu Bitable live schema check")
     if not DOCS_SCHEMA.exists():
         raise SystemExit(f"docs/schema.md not found: {DOCS_SCHEMA}")
 

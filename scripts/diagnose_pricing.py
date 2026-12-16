@@ -38,11 +38,11 @@ def main() -> None:
     args = parse_args()
 
     # Lazy imports so `--help` works even if dependencies are missing in some environments
-    from src.feishu_storage import FeishuStorage
     from src.price_fetcher import PriceFetcher
+    from src.storage import create_storage
     from src.time_utils import bj_now
 
-    storage = FeishuStorage()
+    storage = create_storage()
     fetcher = PriceFetcher(storage=storage)
 
     holdings = storage.get_holdings(account=args.account)

@@ -56,6 +56,8 @@ def test_portfolio_service_generate_report_uses_direct_app_service():
 
 
 def test_portfolio_service_list_accounts_uses_direct_account_service():
+    from src.feishu_storage import FeishuStorage
+
     class FakeClient:
         def list_records(self, table, **_kwargs):
             records = {
@@ -65,7 +67,7 @@ def test_portfolio_service_list_accounts_uses_direct_account_service():
             }
             return records.get(table, [])
 
-    def get_holdings(*, account=None, include_empty=False):
+    def get_holdings(*, account=None, include_empty=False, **_kwargs):
         assert account is None
         assert include_empty is True
         return [
@@ -74,11 +76,9 @@ def test_portfolio_service_list_accounts_uses_direct_account_service():
             SimpleNamespace(account=""),
         ]
 
-    storage = SimpleNamespace(
-        client=FakeClient(),
-        get_holdings=Mock(side_effect=get_holdings),
-        _from_feishu_fields=lambda fields, _table: dict(fields),
-    )
+    storage = FeishuStorage(client=FakeClient())
+    storage.get_holdings = Mock(side_effect=get_holdings)
+    storage._from_feishu_fields = lambda fields, _table: dict(fields)
     service = PortfolioService(storage=storage, default_account="default")
 
     result = service.list_accounts()
@@ -440,7 +440,7 @@ def _scoped_storage(records):
         records = [replace(record, fetched_at=records[0].fetched_at) for record in records]
     def convert(selected):
         return [Holding(**{**record.raw_fields, "record_id": record.record_id}) for record in selected]
-    return SimpleNamespace(get_raw_holdings=Mock(return_value=records), _convert_raw_holdings=Mock(side_effect=convert))
+    return SimpleNamespace(get_raw_holdings=Mock(return_value=records), convert_raw_holdings=Mock(side_effect=convert))
 
 
 def test_non_futu_valuation_uses_real_feishu_storage_facade(tmp_path):
@@ -730,7 +730,7 @@ def test_non_futu_cross_account_raw_row_is_unavailable():
     result = service.get_valuation_evidence(accounts=["lx"], holdings_scope="non_futu")
 
     assert result["status"] == "unavailable"
-    storage._convert_raw_holdings.assert_not_called()
+    storage.convert_raw_holdings.assert_not_called()
     portfolio.fetch_price_snapshot.assert_not_called()
 
 

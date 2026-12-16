@@ -5,6 +5,8 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, Optional
 from uuid import uuid4
 
+from src import config
+
 from .cash_flow_receipt_service import CashFlowReceiptService
 from .holdings_receipt_service import HoldingsReceiptService
 from .operation_state_store import OperationStateStore
@@ -51,6 +53,32 @@ class OperationReceiptOutboxService:
         limit: int = 100,
         receipt_key: Optional[str] = None,
     ) -> Dict[str, Any]:
+        try:
+            notifications_enabled = config.feishu_notifications_enabled()
+        except ValueError as exc:
+            self.store.expire_sending_operation_receipts(receipt_key=receipt_key)
+            return {
+                "success": False,
+                "status": "failed",
+                "error": str(exc),
+                "attempted": 0,
+                "sent": 0,
+                "failed": 0,
+                "unknown": 0,
+                "results": [],
+            }
+        if not notifications_enabled:
+            self.store.expire_sending_operation_receipts(receipt_key=receipt_key)
+            return {
+                "success": True,
+                "status": "skipped",
+                "reason": "notifications_disabled",
+                "attempted": 0,
+                "sent": 0,
+                "failed": 0,
+                "unknown": 0,
+                "results": [],
+            }
         claim_id = uuid4().hex
         rows = self.store.claim_due_operation_receipts(
             limit=limit,

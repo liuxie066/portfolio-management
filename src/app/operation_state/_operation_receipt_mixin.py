@@ -13,7 +13,58 @@ from .._json import canonical_json as _canonical_json
 from ._receipt_tx import insert_operation_receipt_tx
 
 
+_EXPIRED_OPERATION_SENDING_PREDICATE = (
+    "status = 'sending' AND (send_started_at <= ? OR send_started_at IS NULL)"
+)
+
+
 class OperationReceiptMixin:
+    def _operation_receipt_lease_cutoff(self, now_dt: Optional[Any] = None) -> str:
+        current = now_dt if now_dt is not None else self.now_factory()
+        return (current - timedelta(minutes=_CLAIM_LEASE_MINUTES)).isoformat()
+
+    @staticmethod
+    def _expire_sending_operation_receipts_tx(
+        conn: sqlite3.Connection,
+        *,
+        now: str,
+        lease_cutoff: str,
+        receipt_key: Optional[str] = None,
+    ) -> int:
+        where = _EXPIRED_OPERATION_SENDING_PREDICATE
+        params: list[Any] = [now, lease_cutoff]
+        if receipt_key is not None:
+            where += " AND receipt_key = ?"
+            params.append(receipt_key)
+        cursor = conn.execute(
+            f"""
+            UPDATE operation_receipt_outbox
+            SET status = 'unknown', claim_id = NULL,
+                last_error = COALESCE(last_error, 'sending lease expired'),
+                updated_at = ?
+            WHERE {where}
+            """,
+            params,
+        )
+        return int(cursor.rowcount)
+
+    def expire_sending_operation_receipts(
+        self,
+        *,
+        receipt_key: Optional[str] = None,
+    ) -> int:
+        """Mark expired sending operation receipts unknown without claiming due rows."""
+        now_dt = self.now_factory()
+        now = now_dt.isoformat()
+        lease_cutoff = self._operation_receipt_lease_cutoff(now_dt)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return self._expire_sending_operation_receipts_tx(
+                conn,
+                now=now,
+                lease_cutoff=lease_cutoff,
+                receipt_key=receipt_key,
+            )
 
     def enqueue_operation_receipt(
         self,
@@ -47,7 +98,7 @@ class OperationReceiptMixin:
     ) -> list[Dict[str, Any]]:
         now_dt = self.now_factory()
         now = now_dt.isoformat()
-        lease_cutoff = (now_dt - timedelta(minutes=_CLAIM_LEASE_MINUTES)).isoformat()
+        lease_cutoff = self._operation_receipt_lease_cutoff(now_dt)
         resolved_claim_id = claim_id or uuid4().hex
         query = """
             SELECT * FROM operation_receipt_outbox
@@ -72,15 +123,10 @@ class OperationReceiptMixin:
                 """,
                 (now, now, lease_cutoff),
             )
-            conn.execute(
-                """
-                UPDATE operation_receipt_outbox
-                SET status = 'unknown', claim_id = NULL,
-                    last_error = COALESCE(last_error, 'sending lease expired'),
-                    updated_at = ?
-                WHERE status = 'sending' AND send_started_at <= ?
-                """,
-                (now, lease_cutoff),
+            self._expire_sending_operation_receipts_tx(
+                conn,
+                now=now,
+                lease_cutoff=lease_cutoff,
             )
             rows = conn.execute(query, params).fetchall()
             for row in rows:
@@ -177,8 +223,17 @@ class OperationReceiptMixin:
     ) -> None:
         if decision not in {"retry", "mark-sent"}:
             raise ValueError(f"unsupported receipt resolution: {decision}")
-        now = self.now_factory().isoformat()
+        now_dt = self.now_factory()
+        now = now_dt.isoformat()
+        lease_cutoff = self._operation_receipt_lease_cutoff(now_dt)
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._expire_sending_operation_receipts_tx(
+                conn,
+                now=now,
+                lease_cutoff=lease_cutoff,
+                receipt_key=receipt_key,
+            )
             row = conn.execute(
                 "SELECT status FROM operation_receipt_outbox WHERE receipt_key = ?",
                 (receipt_key,),

@@ -57,6 +57,7 @@ flowchart TB
     end
 
     subgraph Storage["Storage"]
+        StorageFactory["storage/{protocol,factory}.py<br/>PortfolioStorageProtocol + create_storage()"]
         FeishuStorage["feishu_storage.py"]
         Repos["feishu/repositories/*"]
         FeishuClient["feishu_client.py"]
@@ -93,7 +94,8 @@ flowchart TB
     AppFacade --> ReportQuery
     AppFacade --> FutuSync
     AppFacade --> FutuReceipt
-    AppFacade --> FeishuStorage
+    AppFacade --> StorageFactory
+    StorageFactory --> FeishuStorage
     CLI --> CashFlow
 
     DailyJob --> AccountNav

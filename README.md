@@ -354,12 +354,18 @@ sudo scripts/install.sh --apply --enable-quality-timer
 - `PORTFOLIO_CONFIG_FILE`
 - `PORTFOLIO_SERVICE_URL`
 - `PM_DATA_DIR`
+- `PM_STORAGE_BACKEND`（对应 `storage.backend`，默认 `feishu`；支持 `feishu` / `sqlite`，纯空白值会显式报错）
+- `PM_SQLITE_DB_PATH`（对应 `storage.sqlite.path`，未设置时默认 `<data.dir>/portfolio.sqlite3`）
+- `PM_FEISHU_NOTIFICATIONS_ENABLED`（对应 `notifications.feishu.enabled`，`feishu` 后端默认 `true`，`sqlite` 后端默认 `false`；关闭后跳过飞书通知发送，但不移除 `feishu` 存储后端所需凭据；非法布尔值会显式报错并拒绝发送）
+- `PM_LYNX_API_ENABLED` / `PM_LYNX_API_BIND_HOST` / `PM_LYNX_API_BIND_PORT`（启用 `service.lynx_api.enabled` 时要求非通配的私网/Tailscale/loopback IP 与 1–65535 合法端口）
 - `PM_REPORTS_DIR`
 - `FUTU_OPEND_HOST` / `FUTU_OPEND_PORT`（NAV 交易日历查询）
 - `FEISHU_AGENT_APP_ID`
 - `FEISHU_AGENT_OPEN_ID`
 - `FEISHU_LISTENER_APP_ID`
 - `FEISHU_APP_TOKEN`
+
+> **当前阶段存储边界说明（PR-1）**：当前 `storage.backend: sqlite` 已支持 `pm config inspect` / `pm config doctor` 分维度配置验收；实际构造存储时 `create_storage()` 会显式以 `STORAGE_BACKEND_NOT_IMPLEMENTED` 拒绝（SQLite 存储引擎将在后续切片实现），且飞书多维表专用入口（事件监听、持仓变更监控、多维表架构迁移）在 `sqlite` 模式下显式以 `FEISHU_BACKEND_REQUIRED` 拒绝。
 
 ## 代码边界
 
@@ -369,11 +375,12 @@ src/
 ├── app/                  # 账户、现金、估值、NAV、日报 payload 等编排服务
 ├── domain/               # NAV 公式、收益/风险、报告投影等纯计算
 ├── pricing/              # 行情服务、provider、缓存策略、汇率
+├── storage/              # 后端无关存储协议与工厂（PortfolioStorageProtocol / create_storage）
 ├── feishu/               # Feishu 表级 repository 和薄 mixin
 ├── maintenance/          # nav_history repair/backfill 等维护入口
 ├── portfolio.py          # 兼容 facade，委托 app/domain
 ├── price_fetcher.py      # 兼容 facade，委托 pricing
-└── feishu_storage.py     # FeishuStorage 门面
+└── feishu_storage.py     # FeishuStorage 门面（实现 PortfolioStorageProtocol）
 ```
 
 新业务优先进入 `src/service/application.py` 和 `src/app/*`；纯计算进入 `src/domain/*`；行情源进入 `src/pricing/providers/*`。不要把新业务继续塞进 `skill_api.py`、`PortfolioManager` 或 `PriceFetcher`。

@@ -24,6 +24,7 @@ class HoldingsReconciliationEvaluation:
     account: Optional[str]
     record_id: Optional[str]
     evidence_by_account: dict[str, FutuAccountEvidence]
+    source: str = "feishu"
 
 
 class HoldingsReconciliationService:
@@ -64,7 +65,7 @@ class HoldingsReconciliationService:
                     "account": evaluation.account,
                     "record_id": evaluation.record_id,
                 },
-                "source": "feishu",
+                "source": evaluation.source,
                 "futu_observation_count": len(evaluation.evidence_by_account),
             }
         )
@@ -169,11 +170,20 @@ class HoldingsReconciliationService:
                 hk_stock_names=hk_stock_names,
             ),
         )
+        source = str(getattr(self.storage, "backend_name", "") or "").strip()
+        if not source:
+            record_sources = {
+                str(getattr(record, "source", "") or "").strip()
+                for record in records
+                if str(getattr(record, "source", "") or "").strip()
+            }
+            source = next(iter(record_sources)) if len(record_sources) == 1 else "feishu"
         return HoldingsReconciliationEvaluation(
             report=report,
             account=account,
             record_id=record_id,
             evidence_by_account=evidence_by_account,
+            source=source,
         )
 
     @staticmethod

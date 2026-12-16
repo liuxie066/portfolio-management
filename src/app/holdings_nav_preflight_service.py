@@ -515,7 +515,7 @@ class HoldingsNavPreflightService:
             self.lock_factory(account_lock_key(account)),
         ):
             records = self.workflow._read_complete_holdings(account=account)
-            source_mode = "feishu"
+            source_mode = str(getattr(self.storage, "backend_name", "feishu") or "feishu").strip()
             if project_futu_dry_run:
                 records = self._project_futu_plan(
                     records,

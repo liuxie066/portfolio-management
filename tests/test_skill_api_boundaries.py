@@ -44,6 +44,7 @@ def test_legacy_transaction_entrypoints_are_absent():
 
 def _init_db_storage():
     storage = Mock()
+    storage.backend_name = "feishu"
     storage.client.app_token = "app-token"
     storage.get_holding_fresh.return_value = None
     storage.get_holdings.return_value = []
@@ -55,7 +56,7 @@ def test_init_db_initial_cash_requires_explicit_broker_before_any_holding_write(
     monkeypatch,
 ):
     storage = _init_db_storage()
-    monkeypatch.setattr(skill_api, "FeishuStorage", Mock(return_value=storage))
+    monkeypatch.setattr(skill_api, "create_storage", Mock(return_value=storage))
 
     result = skill_api.init_db(account="lx", initial_cash=100)
 
@@ -68,7 +69,7 @@ def test_init_db_initial_cash_requires_explicit_broker_before_any_holding_write(
 
 def test_init_db_initial_cash_uses_one_exact_broker_identity(monkeypatch):
     storage = _init_db_storage()
-    monkeypatch.setattr(skill_api, "FeishuStorage", Mock(return_value=storage))
+    monkeypatch.setattr(skill_api, "create_storage", Mock(return_value=storage))
 
     result = skill_api.init_db(
         account="lx",
