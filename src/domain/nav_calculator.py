@@ -30,6 +30,9 @@ class NavValuationProjection:
     hk_exposure_value: Decimal
     stock_weight: Decimal
     cash_weight: Decimal
+    equity_value: Decimal = Decimal("0.00")
+    option_value: Decimal = Decimal("0.00")
+    pending_asset_value: Decimal = Decimal("0.00")
 
 
 @dataclass(frozen=True)
@@ -102,7 +105,54 @@ class NavCalculator:
 
     @classmethod
     def quantize_money(cls, value: Any) -> Decimal:
-        return cls.to_decimal(value).quantize(cls.MONEY_QUANT, rounding=ROUND_HALF_UP)
+        result = cls.to_decimal(value).quantize(cls.MONEY_QUANT, rounding=ROUND_HALF_UP)
+        return Decimal("0.00") if result == 0 else result
+
+    @classmethod
+    def _format_exact_money(cls, value: Any) -> str:
+        return format(cls.quantize_money(value), "f")
+
+    @classmethod
+    def _resolve_exact_detail_money(
+        cls,
+        container: Mapping[str, Any],
+        *,
+        compat_key: str,
+        exact_key: str,
+        field_prefix: str,
+        required: bool,
+    ) -> Decimal:
+        has_compat = compat_key in container
+        has_exact = exact_key in container
+        if not has_compat and not has_exact:
+            if required:
+                raise KeyError(compat_key)
+            return Decimal("0.00")
+        if has_exact and not has_compat:
+            raise ValueError(
+                f"{field_prefix}.{compat_key} is required when {exact_key} is set"
+            )
+        compat_raw = container[compat_key]
+        if isinstance(compat_raw, bool):
+            raise ValueError(f"{field_prefix}.{compat_key} must be a finite number")
+        compat_dec = cls._finite_decimal(compat_raw, field=f"{field_prefix}.{compat_key}")
+        if not has_exact:
+            return compat_dec
+        exact_raw = container[exact_key]
+        if (
+            not isinstance(exact_raw, (str, Decimal, int))
+            or isinstance(exact_raw, bool)
+        ):
+            raise ValueError(f"{field_prefix}.{exact_key} must be an exact finite number")
+        exact_dec = cls._finite_decimal(exact_raw, field=f"{field_prefix}.{exact_key}")
+        quantized_exact = cls.quantize_money(exact_dec)
+        if exact_dec != quantized_exact:
+            raise ValueError(f"{field_prefix}.{exact_key} must be at money precision")
+        if float(compat_dec) != float(quantized_exact):
+            raise ValueError(
+                f"{field_prefix}.{compat_key} disagrees with {field_prefix}.{exact_key}"
+            )
+        return quantized_exact
 
     @classmethod
     def quantize_nav(cls, value: Any) -> Decimal:
@@ -123,30 +173,90 @@ class NavCalculator:
         return parsed
 
     @classmethod
-    def project_valuation(cls, valuation: PortfolioValuation) -> NavValuationProjection:
+    def _nav_field_decimal(cls, obj: Any, field_name: str) -> Optional[Decimal]:
+        if obj is None:
+            return None
+        exact_getter = getattr(obj, "exact_decimal", None)
+        if callable(exact_getter):
+            val = exact_getter(field_name)
+            if val is not None:
+                return val
+        raw = getattr(obj, field_name, None)
+        if raw is None:
+            return None
+        return cls.to_decimal(raw)
+
+    @classmethod
+    def project_valuation(
+        cls,
+        valuation: PortfolioValuation,
+        *,
+        normalized_valuation: Any = None,
+    ) -> NavValuationProjection:
         """Return the sole runtime-to-persisted valuation projection."""
 
-        observed_total = cls._finite_decimal(
-            valuation.total_value_cny,
-            field="total_value_cny",
-        )
-        cash = cls._finite_decimal(valuation.cash_value_cny, field="cash_value_cny")
-        equity = cls._finite_decimal(valuation.stock_value_cny, field="stock_value_cny")
-        fund = cls._finite_decimal(valuation.fund_value_cny, field="fund_value_cny")
+        source_norm = normalized_valuation
+        if source_norm is None:
+            attached = getattr(valuation, "_normalized_valuation", None)
+            attached_digest = getattr(valuation, "_normalized_valuation_digest", None)
+            if (
+                attached is not None
+                and attached_digest is not None
+                and getattr(attached, "digest", None) == attached_digest
+            ):
+                try:
+                    attached.assert_compatible(valuation)
+                except Exception:
+                    source_norm = None
+                else:
+                    source_norm = attached
+
+        if source_norm is not None:
+            observed_total = cls._finite_decimal(
+                source_norm.total_value,
+                field="total_value_cny",
+            )
+            cash = cls._finite_decimal(source_norm.cash_value, field="cash_value_cny")
+            equity = cls._finite_decimal(source_norm.equity_value, field="stock_value_cny")
+            fund = cls._finite_decimal(source_norm.fund_value, field="fund_value_cny")
+            option = cls._finite_decimal(source_norm.option_value, field="option_value_cny")
+            pending = cls._finite_decimal(
+                source_norm.pending_asset_value,
+                field="pending_asset_value_cny",
+            )
+            cn = cls._finite_decimal(source_norm._region_value("中国资产"), field="cn_asset_value")
+            us = cls._finite_decimal(source_norm._region_value("美国资产"), field="us_asset_value")
+            hk = cls._finite_decimal(source_norm._region_value("港股资产"), field="hk_asset_value")
+        else:
+            observed_total = cls._finite_decimal(
+                valuation.total_value_cny,
+                field="total_value_cny",
+            )
+            cash = cls._finite_decimal(valuation.cash_value_cny, field="cash_value_cny")
+            equity = cls._finite_decimal(valuation.stock_value_cny, field="stock_value_cny")
+            fund = cls._finite_decimal(valuation.fund_value_cny, field="fund_value_cny")
+            option = cls._finite_decimal(getattr(valuation, "option_value_cny", 0), field="option_value_cny")
+            pending = cls._finite_decimal(getattr(valuation, "pending_asset_value_cny", 0), field="pending_asset_value_cny")
+            cn = cls._finite_decimal(valuation.cn_asset_value, field="cn_asset_value")
+            us = cls._finite_decimal(valuation.us_asset_value, field="us_asset_value")
+            hk = cls._finite_decimal(valuation.hk_asset_value, field="hk_asset_value")
+
         persisted_cash = cls.quantize_money(cash)
-        option = cls._finite_decimal(getattr(valuation, "option_value_cny", 0), field="option_value_cny")
-        pending = cls._finite_decimal(getattr(valuation, "pending_asset_value_cny", 0), field="pending_asset_value_cny")
-        persisted_non_cash = cls.quantize_money(equity + fund + option + pending)
+        persisted_equity = cls.quantize_money(equity)
         persisted_fund = cls.quantize_money(fund)
+        persisted_option = cls.quantize_money(option)
+        persisted_pending = cls.quantize_money(pending)
+        persisted_non_cash = cls.quantize_money(equity + fund + option + pending)
         persisted_total = persisted_cash + persisted_non_cash
-        if cls.quantize_money(observed_total) != persisted_total:
+        if (
+            persisted_non_cash
+            != persisted_equity + persisted_fund + persisted_option + persisted_pending
+            or cls.quantize_money(observed_total) != persisted_total
+        ):
             raise ValueError(
                 "valuation decomposition mismatch: total_value_cny must equal "
                 "cash_value_cny + stock_value_cny + fund_value_cny + option_value_cny + pending_asset_value_cny"
             )
-        cn = cls._finite_decimal(valuation.cn_asset_value, field="cn_asset_value")
-        us = cls._finite_decimal(valuation.us_asset_value, field="us_asset_value")
-        hk = cls._finite_decimal(valuation.hk_asset_value, field="hk_asset_value")
         stock_weight = (
             persisted_non_cash / persisted_total
             if persisted_total > 0
@@ -167,6 +277,9 @@ class NavCalculator:
             hk_exposure_value=cls.quantize_money(hk),
             stock_weight=cls.quantize_weight(stock_weight),
             cash_weight=cls.quantize_weight(cash_weight),
+            equity_value=persisted_equity,
+            option_value=persisted_option,
+            pending_asset_value=persisted_pending,
         )
 
     @classmethod
@@ -231,24 +344,32 @@ class NavCalculator:
         return cls.calc_period_return(nav, base_nav)
 
     @classmethod
-    def calc_mtd_pnl(cls, total_value: float, prev_month_end_nav, monthly_cash_flow: float) -> Optional[float]:
+    def calc_mtd_pnl_decimal(cls, total_value: Any, prev_month_end_nav, monthly_cash_flow: Any) -> Optional[Decimal]:
         if not prev_month_end_nav:
             return None
-        return float(
-            cls.to_decimal(total_value)
-            - cls.to_decimal(prev_month_end_nav.total_value)
-            - cls.to_decimal(monthly_cash_flow)
-        )
+        prev_total = cls._nav_field_decimal(prev_month_end_nav, "total_value")
+        if prev_total is None:
+            return None
+        return cls.to_decimal(total_value) - prev_total - cls.to_decimal(monthly_cash_flow)
+
+    @classmethod
+    def calc_mtd_pnl(cls, total_value: float, prev_month_end_nav, monthly_cash_flow: float) -> Optional[float]:
+        result = cls.calc_mtd_pnl_decimal(total_value, prev_month_end_nav, monthly_cash_flow)
+        return float(result) if result is not None else None
+
+    @classmethod
+    def calc_ytd_pnl_decimal(cls, total_value: Any, prev_year_end_nav, yearly_cash_flow: Any) -> Optional[Decimal]:
+        if not prev_year_end_nav:
+            return None
+        prev_total = cls._nav_field_decimal(prev_year_end_nav, "total_value")
+        if prev_total is None:
+            return None
+        return cls.to_decimal(total_value) - prev_total - cls.to_decimal(yearly_cash_flow)
 
     @classmethod
     def calc_ytd_pnl(cls, total_value: float, prev_year_end_nav, yearly_cash_flow: float) -> Optional[float]:
-        if not prev_year_end_nav:
-            return None
-        return float(
-            cls.to_decimal(total_value)
-            - cls.to_decimal(prev_year_end_nav.total_value)
-            - cls.to_decimal(yearly_cash_flow)
-        )
+        result = cls.calc_ytd_pnl_decimal(total_value, prev_year_end_nav, yearly_cash_flow)
+        return float(result) if result is not None else None
 
     @classmethod
     def calc_nav_metrics(
@@ -287,11 +408,11 @@ class NavCalculator:
                     "historical_evidence_required: previous NAV requires nav and shares"
                 )
             last_nav_nav_dec = cls._finite_decimal(
-                last_nav.nav,
+                cls._nav_field_decimal(last_nav, "nav"),
                 field="previous_nav.nav",
             )
             last_nav_shares_dec = cls._finite_decimal(
-                last_nav.shares,
+                cls._nav_field_decimal(last_nav, "shares"),
                 field="previous_nav.shares",
             )
             if last_nav_nav_dec <= 0 or last_nav_shares_dec < 0:
@@ -338,29 +459,50 @@ class NavCalculator:
             cumulative_nav_change = cls.calc_period_return(nav, first_year_data["prev_end"].nav)
 
         if yesterday_nav and yesterday_nav.date and (today - yesterday_nav.date).days == 1:
-            daily_appreciation = float(total_value_dec - cls.to_decimal(yesterday_nav.total_value) - cf_for_shares_dec)
+            yesterday_total_dec = cls._nav_field_decimal(yesterday_nav, "total_value")
+            daily_appreciation_dec: Optional[Decimal] = (
+                total_value_dec - yesterday_total_dec - cf_for_shares_dec
+                if yesterday_total_dec is not None
+                else None
+            )
+            daily_appreciation = float(daily_appreciation_dec) if daily_appreciation_dec is not None else None
         else:
+            daily_appreciation_dec = None
             daily_appreciation = None
 
-        month_appreciation = cls.calc_mtd_pnl(total_value, prev_month_end_nav, monthly_cash_flow)
-        year_appreciation = cls.calc_ytd_pnl(total_value, prev_year_end_nav, yearly_cash_flow)
+        month_appreciation_dec = cls.calc_mtd_pnl_decimal(total_value_dec, prev_month_end_nav, monthly_cash_flow)
+        month_appreciation = float(month_appreciation_dec) if month_appreciation_dec is not None else None
+        year_appreciation_dec = cls.calc_ytd_pnl_decimal(total_value_dec, prev_year_end_nav, yearly_cash_flow)
+        year_appreciation = float(year_appreciation_dec) if year_appreciation_dec is not None else None
 
         sorted_years = sorted(yearly_data.keys())
         for i, yr_str in enumerate(sorted_years):
             yd = yearly_data[yr_str]
             if i == 0:
                 if yd["end"] and initial_value is not None:
-                    yd["appreciation"] = yd["end"].total_value - initial_value - yd["cash_flow"]
+                    yd["appreciation"] = float(
+                        cls._nav_field_decimal(yd["end"], "total_value")
+                        - cls.to_decimal(initial_value)
+                        - cls.to_decimal(yd["cash_flow"])
+                    )
                 else:
                     yd["appreciation"] = None
             else:
                 prev_yd = yearly_data[sorted_years[i - 1]]
                 if yd["end"] and prev_yd["end"]:
-                    yd["appreciation"] = yd["end"].total_value - prev_yd["end"].total_value - yd["cash_flow"]
+                    yd["appreciation"] = float(
+                        cls._nav_field_decimal(yd["end"], "total_value")
+                        - cls._nav_field_decimal(prev_yd["end"], "total_value")
+                        - cls.to_decimal(yd["cash_flow"])
+                    )
                 else:
                     yd["appreciation"] = None
 
-        cumulative_appreciation = (total_value - initial_value - cumulative_cash_flow) if initial_value else 0.0
+        cumulative_appreciation = (
+            float(total_value_dec - cls.to_decimal(initial_value) - cls.to_decimal(cumulative_cash_flow))
+            if initial_value
+            else 0.0
+        )
 
         cagr = 0.0
         if first_year_data and first_year_data["prev_end"] and first_year_data["prev_end"].nav > 0 and nav > 0:
@@ -383,6 +525,26 @@ class NavCalculator:
             "initial_value": initial_value,
             "first_year_data": first_year_data,
             "cagr": cagr,
+            "exact_decimals": {
+                "shares": cls.quantize_money(shares_dec),
+                "share_change": cls.quantize_money(shares_change_dec),
+                "nav": nav_dec,
+                "pnl": (
+                    cls.quantize_money(daily_appreciation_dec)
+                    if daily_appreciation_dec is not None
+                    else None
+                ),
+                "mtd_pnl": (
+                    cls.quantize_money(month_appreciation_dec)
+                    if month_appreciation_dec is not None
+                    else None
+                ),
+                "ytd_pnl": (
+                    cls.quantize_money(year_appreciation_dec)
+                    if year_appreciation_dec is not None
+                    else None
+                ),
+            },
         }
 
     @classmethod
@@ -511,52 +673,91 @@ class NavCalculator:
             except Exception:
                 errors.append(f"{field} 必须是有限数")
 
-        if nav_record.cash_value is None or nav_record.stock_value is None:
+        nav_total_dec = cls._nav_field_decimal(nav_record, "total_value")
+        nav_cash_dec = cls._nav_field_decimal(nav_record, "cash_value")
+        nav_stock_dec = cls._nav_field_decimal(nav_record, "stock_value")
+        nav_fund_dec = cls._nav_field_decimal(nav_record, "fund_value")
+        nav_shares_dec = cls._nav_field_decimal(nav_record, "shares")
+        nav_nav_dec = cls._nav_field_decimal(nav_record, "nav")
+        nav_share_change_dec = cls._nav_field_decimal(nav_record, "share_change")
+        nav_pnl_dec = cls._nav_field_decimal(nav_record, "pnl")
+        nav_mtd_pnl_dec = cls._nav_field_decimal(nav_record, "mtd_pnl")
+        nav_ytd_pnl_dec = cls._nav_field_decimal(nav_record, "ytd_pnl")
+        nav_cash_flow_dec = cls._nav_field_decimal(nav_record, "cash_flow")
+
+        if nav_cash_dec is None or nav_stock_dec is None:
             errors.append("cash_value/stock_value 缺失（必填）")
         else:
-            expected_total = float(cls.quantize_money(cls.to_decimal(nav_record.stock_value) + cls.to_decimal(nav_record.cash_value)))
-            if not cls.money_equal(nav_record.total_value, expected_total):
-                errors.append(f"total_value 不等于 stock_value + cash_value: {nav_record.total_value} != {expected_total}")
+            expected_total = cls.quantize_money(nav_stock_dec + nav_cash_dec)
+            if not cls.money_equal(nav_total_dec, expected_total):
+                errors.append(f"total_value 不等于 stock_value + cash_value: {nav_total_dec} != {expected_total}")
 
-        option_details = (nav_record.details or {}).get("options")
+        option_details = details.get("options")
         if option_details is not None:
             try:
-                option_value = cls._finite_decimal(option_details["net_value_cny"], field="options.net_value_cny")
-                equity_value = cls._finite_decimal(option_details["equity_value_cny"], field="options.equity_value_cny")
-                fund_value = cls._finite_decimal(nav_record.fund_value, field="fund_value")
-                pending_value = cls._finite_decimal(
-                    (nav_record.details or {}).get("pending_asset_value_cny", 0), field="pending_asset_value_cny",
+                if not isinstance(option_details, Mapping):
+                    raise TypeError("options details must be a mapping")
+                option_value = cls._resolve_exact_detail_money(
+                    option_details,
+                    compat_key="net_value_cny",
+                    exact_key="net_value_cny_exact",
+                    field_prefix="options",
+                    required=True,
                 )
-                if not cls.money_equal(nav_record.stock_value, equity_value + fund_value + option_value + pending_value):
+                equity_value = cls._resolve_exact_detail_money(
+                    option_details,
+                    compat_key="equity_value_cny",
+                    exact_key="equity_value_cny_exact",
+                    field_prefix="options",
+                    required=True,
+                )
+                fund_value = cls._finite_decimal(nav_fund_dec, field="fund_value")
+                pending_value = cls._resolve_exact_detail_money(
+                    details,
+                    compat_key="pending_asset_value_cny",
+                    exact_key="pending_asset_value_cny_exact",
+                    field_prefix="details",
+                    required=False,
+                )
+                if not cls.money_equal(nav_stock_dec, equity_value + fund_value + option_value + pending_value):
                     errors.append("non-cash value disagrees with the option valuation breakdown")
             except (KeyError, TypeError, ValueError):
                 errors.append("invalid option valuation breakdown")
-        elif (
-            nav_record.fund_value is not None
-            and nav_record.stock_value is not None
-            and nav_record.fund_value >= 0
-            and nav_record.stock_value >= 0
-            and cls.quantize_money(nav_record.fund_value) > cls.quantize_money(nav_record.stock_value)
-        ):
-            errors.append(
-                "fund_value 必须是已持久化 stock_value（非现金）的子集"
-            )
+        else:
+            if (
+                "pending_asset_value_cny" in details
+                or "pending_asset_value_cny_exact" in details
+            ):
+                try:
+                    cls._resolve_exact_detail_money(
+                        details,
+                        compat_key="pending_asset_value_cny",
+                        exact_key="pending_asset_value_cny_exact",
+                        field_prefix="details",
+                        required=False,
+                    )
+                except (KeyError, TypeError, ValueError):
+                    errors.append("invalid pending_asset_value_cny breakdown")
+            if (
+                nav_fund_dec is not None
+                and nav_stock_dec is not None
+                and nav_fund_dec >= 0
+                and nav_stock_dec >= 0
+                and cls.quantize_money(nav_fund_dec) > cls.quantize_money(nav_stock_dec)
+            ):
+                errors.append(
+                    "fund_value 必须是已持久化 stock_value（非现金）的子集"
+                )
 
-        if nav_record.total_value is not None and nav_record.total_value > 0:
+        if nav_total_dec is not None and nav_total_dec > 0:
             if nav_record.stock_weight is None or nav_record.cash_weight is None:
                 errors.append("stock_weight/cash_weight 缺失（必填）")
-            elif nav_record.stock_value is not None and nav_record.cash_value is not None:
+            elif nav_stock_dec is not None and nav_cash_dec is not None:
                 expected_stock_weight = float(
-                    cls.quantize_weight(
-                        cls.to_decimal(nav_record.stock_value)
-                        / cls.to_decimal(nav_record.total_value)
-                    )
+                    cls.quantize_weight(nav_stock_dec / nav_total_dec)
                 )
                 expected_cash_weight = float(
-                    cls.quantize_weight(
-                        cls.to_decimal(nav_record.cash_value)
-                        / cls.to_decimal(nav_record.total_value)
-                    )
+                    cls.quantize_weight(nav_cash_dec / nav_total_dec)
                 )
                 if not cls.approx_equal(nav_record.stock_weight, expected_stock_weight, tolerance=1e-6):
                     errors.append(
@@ -571,56 +772,54 @@ class NavCalculator:
                     errors.append(f"stock_weight + cash_weight 不接近 1: {weights_sum}")
 
         if is_closed:
-            if not cls.money_equal(nav_record.shares, 0.0):
+            if not cls.money_equal(nav_shares_dec, Decimal("0")):
                 errors.append("CLOSED NAV shares 必须为 0")
-            if not cls.nav_equal(nav_record.nav, 1.0):
+            if not cls.nav_equal(nav_nav_dec, Decimal("1")):
                 errors.append("CLOSED NAV nav 必须为 1")
-            if not cls.money_equal(nav_record.share_change, 0.0):
+            if not cls.money_equal(nav_share_change_dec, Decimal("0")):
                 errors.append("CLOSED NAV share_change 必须为 0")
-        elif nav_record.shares and nav_record.shares > 0 and nav_record.nav is not None:
-            expected_nav = float(cls.quantize_nav(cls.to_decimal(nav_record.total_value) / cls.to_decimal(nav_record.shares)))
-            if not cls.approx_equal(nav_record.nav, expected_nav, tolerance=1e-6):
-                errors.append(f"nav 不等于 total_value / shares: {nav_record.nav} != {expected_nav}")
+        elif nav_shares_dec and nav_shares_dec > 0 and nav_nav_dec is not None:
+            expected_nav = cls.quantize_nav(nav_total_dec / nav_shares_dec)
+            if not cls.approx_equal(float(nav_nav_dec), float(expected_nav), tolerance=1e-6):
+                errors.append(f"nav 不等于 total_value / shares: {nav_nav_dec} != {expected_nav}")
         else:
             errors.append("非 CLOSED NAV 要求 shares > 0 且 nav 存在")
 
         effective_cash_flow = gap_cash_flow if gap_cash_flow is not None else daily_cash_flow
-        if not cls.money_equal(nav_record.cash_flow, daily_cash_flow):
+        if not cls.money_equal(nav_cash_flow_dec, daily_cash_flow):
             errors.append(
-                f"cash_flow 列必须是当日资金流: {nav_record.cash_flow} != {daily_cash_flow}"
+                f"cash_flow 列必须是当日资金流: {nav_cash_flow_dec} != {daily_cash_flow}"
             )
         if not is_closed:
+            last_nav_nav_dec = cls._nav_field_decimal(last_nav, "nav")
+            last_nav_shares_dec = cls._nav_field_decimal(last_nav, "shares")
             if (
                 last_nav is not None
-                and last_nav.nav is not None
-                and last_nav.nav > 0
-                and last_nav.shares is not None
+                and last_nav_nav_dec is not None
+                and last_nav_nav_dec > 0
+                and last_nav_shares_dec is not None
             ):
-                expected_share_change = float(
-                    cls.quantize_money(
-                        cls.to_decimal(effective_cash_flow) / cls.to_decimal(last_nav.nav)
-                    )
+                expected_share_change = cls.quantize_money(
+                    cls.to_decimal(effective_cash_flow) / last_nav_nav_dec
                 )
-                expected_shares = float(
-                    cls.quantize_money(
-                        cls.to_decimal(last_nav.shares or 0)
-                        + cls.to_decimal(effective_cash_flow) / cls.to_decimal(last_nav.nav)
-                    )
+                expected_shares = cls.quantize_money(
+                    last_nav_shares_dec
+                    + cls.to_decimal(effective_cash_flow) / last_nav_nav_dec
                 )
-                if not cls.money_equal(nav_record.share_change, expected_share_change):
+                if not cls.money_equal(nav_share_change_dec, expected_share_change):
                     errors.append(
                         f"share_change 与 gap cash flow 不一致: "
-                        f"{nav_record.share_change} != {expected_share_change}"
+                        f"{nav_share_change_dec} != {expected_share_change}"
                     )
-                if not cls.money_equal(nav_record.shares, expected_shares):
+                if not cls.money_equal(nav_shares_dec, expected_shares):
                     errors.append(
                         f"shares 与上期份额及 gap cash flow 不一致: "
-                        f"{nav_record.shares} != {expected_shares}"
+                        f"{nav_shares_dec} != {expected_shares}"
                     )
             elif last_nav is None:
-                if not cls.money_equal(nav_record.share_change, effective_cash_flow):
+                if not cls.money_equal(nav_share_change_dec, effective_cash_flow):
                     errors.append("首条 NAV share_change 应等于 gap cash flow")
-                if not cls.money_equal(nav_record.shares, nav_record.total_value):
+                if not cls.money_equal(nav_shares_dec, nav_total_dec):
                     errors.append("首条 NAV shares 应等于 total_value")
 
         expected_pnl = None
@@ -630,18 +829,16 @@ class NavCalculator:
             and getattr(last_nav, "date", None) is not None
             and (nav_record.date - last_nav.date).days == 1
         ):
-            expected_pnl = float(
-                cls.quantize_money(
-                    cls.to_decimal(nav_record.total_value)
-                    - cls.to_decimal(last_nav.total_value)
-                    - cls.to_decimal(effective_cash_flow)
-                )
+            expected_pnl = cls.quantize_money(
+                nav_total_dec
+                - cls._nav_field_decimal(last_nav, "total_value")
+                - cls.to_decimal(effective_cash_flow)
             )
         strict_final_record = bool(require_finality) or details.get("finality") is not None
         if (
-            nav_record.pnl is not None or strict_final_record
-        ) and not cls.money_equal(nav_record.pnl, expected_pnl):
-            errors.append(f"pnl 不一致: {nav_record.pnl} != {expected_pnl}")
+            nav_pnl_dec is not None or strict_final_record
+        ) and not cls.money_equal(nav_pnl_dec, expected_pnl):
+            errors.append(f"pnl 不一致: {nav_pnl_dec} != {expected_pnl}")
 
         basis = details.get("cash_flow_basis")
         if isinstance(basis, Mapping):
@@ -692,22 +889,22 @@ class NavCalculator:
         if not cls.approx_equal_quantized(nav_record.ytd_nav_change, expected_ytd, cls.quantize_nav):
             errors.append(f"ytd_nav_change 不一致: {nav_record.ytd_nav_change} != {expected_ytd}")
 
-        expected_mtd_pnl = cls.calc_mtd_pnl(nav_record.total_value, prev_month_end_nav, monthly_cash_flow)
+        expected_mtd_pnl = cls.calc_mtd_pnl_decimal(nav_total_dec, prev_month_end_nav, monthly_cash_flow)
         if expected_mtd_pnl is not None:
-            expected_mtd_pnl = float(cls.quantize_money(expected_mtd_pnl))
-        if not cls.money_equal(nav_record.mtd_pnl, expected_mtd_pnl):
-            errors.append(f"mtd_pnl 不一致: {nav_record.mtd_pnl} != {expected_mtd_pnl}")
+            expected_mtd_pnl = cls.quantize_money(expected_mtd_pnl)
+        if not cls.money_equal(nav_mtd_pnl_dec, expected_mtd_pnl):
+            errors.append(f"mtd_pnl 不一致: {nav_mtd_pnl_dec} != {expected_mtd_pnl}")
 
-        expected_ytd_pnl = cls.calc_ytd_pnl(nav_record.total_value, prev_year_end_nav, yearly_cash_flow)
+        expected_ytd_pnl = cls.calc_ytd_pnl_decimal(nav_total_dec, prev_year_end_nav, yearly_cash_flow)
         if expected_ytd_pnl is not None:
-            expected_ytd_pnl = float(cls.quantize_money(expected_ytd_pnl))
-        if not cls.money_equal(nav_record.ytd_pnl, expected_ytd_pnl):
-            errors.append(f"ytd_pnl 不一致: {nav_record.ytd_pnl} != {expected_ytd_pnl}")
+            expected_ytd_pnl = cls.quantize_money(expected_ytd_pnl)
+        if not cls.money_equal(nav_ytd_pnl_dec, expected_ytd_pnl):
+            errors.append(f"ytd_pnl 不一致: {nav_ytd_pnl_dec} != {expected_ytd_pnl}")
 
         if initial_value is not None and nav_record.details is not None:
             expected_cum_pnl = float(
                 cls.quantize_money(
-                    cls.to_decimal(nav_record.total_value)
+                    nav_total_dec
                     - cls.to_decimal(initial_value)
                     - cls.to_decimal(cumulative_cash_flow)
                 )
@@ -775,6 +972,7 @@ class NavCalculator:
         initial_value,
         first_year_data,
         cagr=0.0,
+        exact_decimals: Optional[Mapping[str, Optional[Decimal]]] = None,
     ) -> NAVHistory:
         details = {
             "monthly_cash_flow": float(cls.quantize_money(monthly_cash_flow)),
@@ -786,15 +984,61 @@ class NavCalculator:
             "cagr": float(cls.quantize_nav(cagr)),
             "cagr_pct": float(cls.quantize_money(cagr * 100)),
         }
-        if getattr(valuation, "option_value_cny", 0) or any(
+        proj = getattr(valuation, "_valuation_projection", None)
+        if not isinstance(proj, NavValuationProjection) and getattr(valuation, "_normalized_valuation", None) is not None:
+            try:
+                proj = cls.project_valuation(valuation)
+            except Exception:
+                proj = None
+
+        exact_equity = (
+            proj.equity_value
+            if isinstance(proj, NavValuationProjection)
+            else cls.quantize_money(valuation.stock_value_cny)
+        )
+        exact_option = (
+            proj.option_value
+            if isinstance(proj, NavValuationProjection)
+            else cls.quantize_money(getattr(valuation, "option_value_cny", 0))
+        )
+        exact_pending = (
+            proj.pending_asset_value
+            if isinstance(proj, NavValuationProjection)
+            else cls.quantize_money(getattr(valuation, "pending_asset_value_cny", 0))
+        )
+        exact_fund = (
+            proj.fund_value
+            if isinstance(proj, NavValuationProjection)
+            else cls.quantize_money(valuation.fund_value_cny)
+        )
+        exact_cn = (
+            proj.cn_exposure_value
+            if isinstance(proj, NavValuationProjection)
+            else cls.quantize_money(valuation.cn_asset_value)
+        )
+        exact_us = (
+            proj.us_exposure_value
+            if isinstance(proj, NavValuationProjection)
+            else cls.quantize_money(valuation.us_asset_value)
+        )
+        exact_hk = (
+            proj.hk_exposure_value
+            if isinstance(proj, NavValuationProjection)
+            else cls.quantize_money(valuation.hk_asset_value)
+        )
+
+        if exact_option != 0 or any(
             holding.asset_type.value == "option" for holding in getattr(valuation, "holdings", ())
         ):
             details["options"] = {
-                "net_value_cny": float(cls.quantize_money(valuation.option_value_cny)),
-                "equity_value_cny": float(cls.quantize_money(valuation.stock_value_cny)),
+                "net_value_cny": float(exact_option),
+                "equity_value_cny": float(exact_equity),
+                "net_value_cny_exact": cls._format_exact_money(exact_option),
+                "equity_value_cny_exact": cls._format_exact_money(exact_equity),
             }
-        if getattr(valuation, "pending_asset_value_cny", 0):
-            details["pending_asset_value_cny"] = float(cls.quantize_money(valuation.pending_asset_value_cny))
+        if exact_pending != 0:
+            details["pending_asset_value_cny"] = float(exact_pending)
+            details["pending_asset_value_cny_exact"] = cls._format_exact_money(exact_pending)
         for yr_str, yd in yearly_data.items():
             nav_change = yd.get("nav_change")
             appreciation = yd.get("appreciation")
@@ -802,26 +1046,38 @@ class NavCalculator:
             details[f"appreciation_{yr_str}"] = float(cls.quantize_money(appreciation)) if appreciation is not None else None
             details[f"cash_flow_{yr_str}"] = float(cls.quantize_money(yd.get("cash_flow", 0)))
 
+        exact_map = dict(exact_decimals or {})
+        exact_shares = exact_map["shares"] if "shares" in exact_map and exact_map["shares"] is not None else shares
+        exact_share_change = (
+            exact_map["share_change"]
+            if "share_change" in exact_map and exact_map["share_change"] is not None
+            else shares_change
+        )
+        exact_nav = exact_map["nav"] if "nav" in exact_map and exact_map["nav"] is not None else nav
+        exact_pnl = exact_map["pnl"] if "pnl" in exact_map else daily_appreciation
+        exact_mtd_pnl = exact_map["mtd_pnl"] if "mtd_pnl" in exact_map else month_appreciation
+        exact_ytd_pnl = exact_map["ytd_pnl"] if "ytd_pnl" in exact_map else year_appreciation
+
         return NAVHistory(
             date=today,
             account=account,
-            total_value=float(cls.quantize_money(total_value)),
-            cash_value=float(cls.quantize_money(cash_value)),
-            stock_value=float(cls.quantize_money(stock_value)),
-            fund_value=float(cls.quantize_money(valuation.fund_value_cny)),
-            cn_stock_value=float(cls.quantize_money(valuation.cn_asset_value)),
-            us_stock_value=float(cls.quantize_money(valuation.us_asset_value)),
-            hk_stock_value=float(cls.quantize_money(valuation.hk_asset_value)),
-            stock_weight=float(cls.quantize_weight(stock_ratio)),
-            cash_weight=float(cls.quantize_weight(cash_ratio)),
-            shares=float(cls.quantize_money(shares)),
-            nav=float(cls.quantize_nav(nav)),
-            cash_flow=float(cls.quantize_money(daily_cash_flow)),
-            share_change=float(cls.quantize_money(shares_change)),
-            mtd_nav_change=float(cls.quantize_nav(month_nav_change)) if month_nav_change is not None else None,
-            ytd_nav_change=float(cls.quantize_nav(year_nav_change)) if year_nav_change is not None else None,
-            pnl=float(cls.quantize_money(daily_appreciation)) if daily_appreciation is not None else None,
-            mtd_pnl=float(cls.quantize_money(month_appreciation)) if month_appreciation is not None else None,
-            ytd_pnl=float(cls.quantize_money(year_appreciation)) if year_appreciation is not None else None,
+            total_value=cls.quantize_money(total_value),
+            cash_value=cls.quantize_money(cash_value),
+            stock_value=cls.quantize_money(stock_value),
+            fund_value=cls.quantize_money(exact_fund),
+            cn_stock_value=cls.quantize_money(exact_cn),
+            us_stock_value=cls.quantize_money(exact_us),
+            hk_stock_value=cls.quantize_money(exact_hk),
+            stock_weight=cls.quantize_weight(stock_ratio),
+            cash_weight=cls.quantize_weight(cash_ratio),
+            shares=cls.quantize_money(exact_shares),
+            nav=cls.quantize_nav(exact_nav),
+            cash_flow=cls.quantize_money(daily_cash_flow),
+            share_change=cls.quantize_money(exact_share_change),
+            mtd_nav_change=cls.quantize_nav(month_nav_change) if month_nav_change is not None else None,
+            ytd_nav_change=cls.quantize_nav(year_nav_change) if year_nav_change is not None else None,
+            pnl=cls.quantize_money(exact_pnl) if exact_pnl is not None else None,
+            mtd_pnl=cls.quantize_money(exact_mtd_pnl) if exact_mtd_pnl is not None else None,
+            ytd_pnl=cls.quantize_money(exact_ytd_pnl) if exact_ytd_pnl is not None else None,
             details=details,
         )

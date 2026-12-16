@@ -1,6 +1,7 @@
 """Best-effort Feishu delivery for durable cash-flow effect receipts."""
 from __future__ import annotations
 
+from pathlib import Path
 import shlex
 from typing import Any, Callable, Dict, Optional
 
@@ -8,7 +9,7 @@ from src import config
 from src.app.notification_shells import render_receipt
 from src.feishu.errors import FeishuMessageNotSent
 from src.feishu_client import FeishuClient
-from src.process_lock import process_lock
+from src.process_lock import host_quiesce_shared, process_lock, resolve_quiesce_data_dir
 
 from .cash_flow_effect_store import CashFlowEffectStore
 from .receipt_delivery import receipt_outcome
@@ -70,7 +71,20 @@ class CashFlowEffectReceiptService:
             config_error = str(exc)
             notifications_enabled = False
         db_path = self.store.db_path.resolve()
-        with process_lock(f"cash-flow-effect-receipts:{db_path}", data_dir=db_path.parent):
+        quiesce_fn = getattr(self.store, "_quiesce_data_dir", None)
+        quiesce_dir = (
+            Path(quiesce_fn())
+            if callable(quiesce_fn)
+            else resolve_quiesce_data_dir(db_path.parent)
+        )
+        with (
+            host_quiesce_shared(data_dir=quiesce_dir),
+            process_lock(
+                f"cash-flow-effect-receipts:{db_path}",
+                data_dir=db_path.parent,
+                quiesce=False,
+            ),
+        ):
             interrupted = self.store.recover_interrupted_receipt_sends()
             if config_error is not None:
                 return {

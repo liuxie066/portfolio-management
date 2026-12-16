@@ -755,6 +755,65 @@ class HoldingsRepository:
         return holdings
 
     @staticmethod
+    def _feishu_projected_holding(holding: Holding) -> Holding:
+        """Project a Holding onto Feishu's persisted 2-decimal avg_cost precision."""
+        canonical = canonical_holding(holding)
+        if canonical.avg_cost is None:
+            return canonical
+        persisted_avg = Decimal(str(canonical.avg_cost))
+        if canonical.exact_avg_cost == persisted_avg:
+            return canonical
+        projected = canonical.model_copy(update={"avg_cost": persisted_avg})
+        projected._avg_cost_from_float = False
+        return projected
+
+    @staticmethod
+    def _assert_feishu_quantity_precision(
+        exact_quantity: Decimal,
+        wire_quantity: Any,
+    ) -> None:
+        """Fail closed before writing if quantity cannot round-trip through Feishu float wire."""
+        if wire_quantity is None:
+            raise ValueError("Feishu holdings quantity target cannot be None")
+        persisted_qty = Decimal(str(wire_quantity))
+        if exact_quantity != persisted_qty:
+            raise ValueError(
+                "Feishu holdings quantity cannot round-trip losslessly through "
+                f"float wire representation: exact={exact_quantity}, "
+                f"persisted={persisted_qty}"
+            )
+
+    def _assert_feishu_target_precision(self, target: HoldingTarget) -> None:
+        """Fail closed before writing if owned quantity/avg_cost cannot round-trip on Feishu."""
+        if "quantity" in target.owned_fields:
+            wire_qty = self._normalize_numeric_field(
+                'holdings',
+                'quantity',
+                target.values.get("quantity"),
+            )
+            self._assert_feishu_quantity_precision(
+                target.exact_quantity,
+                wire_qty,
+            )
+        if "avg_cost" in target.owned_fields:
+            raw_avg = target.values.get("avg_cost")
+            if raw_avg is None:
+                if target.exact_avg_cost is not None:
+                    raise ValueError(
+                        "Feishu holdings avg_cost target disagrees between values=None and "
+                        f"exact_avg_cost={target.exact_avg_cost}"
+                    )
+                return
+            wire_avg = self._normalize_numeric_field('holdings', 'avg_cost', raw_avg)
+            persisted_dec = Decimal(str(wire_avg))
+            if target.exact_avg_cost != persisted_dec or Decimal(str(raw_avg)) != persisted_dec:
+                raise ValueError(
+                    "Feishu holdings avg_cost exceeds 2-decimal persistence precision: "
+                    f"exact={target.exact_avg_cost}, persisted={persisted_dec}; "
+                    "project holding target to Feishu precision before writing"
+                )
+
+    @staticmethod
     def _wire_mutation_values(values: Dict[str, Any]) -> Dict[str, Any]:
         normalized = dict(values)
         if isinstance(normalized.get('tag'), tuple):
@@ -767,6 +826,7 @@ class HoldingsRepository:
 
         if not isinstance(target, HoldingTarget):
             raise TypeError("replace_holding requires HoldingTarget")
+        self._assert_feishu_target_precision(target)
         _fresh, current = self._fresh_base_for_target(target)
         now = bj_now_naive()
         if current is not None:
@@ -853,11 +913,16 @@ class HoldingsRepository:
             raise
         desired = canonical_holding(current)
         for field_name, value in patch.values.items():
-            setattr(
-                desired,
-                field_name,
-                list(value) if field_name == 'tag' else value,
-            )
+            if field_name == 'tag':
+                setattr(desired, field_name, list(value))
+            elif field_name == 'quantity':
+                setattr(desired, field_name, patch.exact_quantity)
+            elif field_name == 'avg_cost':
+                setattr(desired, field_name, patch.exact_avg_cost)
+            else:
+                setattr(desired, field_name, value)
+        if 'avg_cost' in patch.owned_fields and desired.avg_cost is not None:
+            desired = self._feishu_projected_holding(desired)
         target = HoldingTarget.from_holdings(
             base=current,
             target=desired,
@@ -887,18 +952,22 @@ class HoldingsRepository:
                     owned.add(optional_field)
             if canonical.tag:
                 owned.add('tag')
-            desired = canonical
+            desired = self._feishu_projected_holding(canonical)
         else:
             desired = canonical_holding(base)
             incoming_values = holding_values(canonical)
             for field_name in owned:
-                setattr(
-                    desired,
-                    field_name,
-                    list(incoming_values[field_name])
-                    if field_name == 'tag'
-                    else incoming_values[field_name],
-                )
+                if field_name == 'tag':
+                    value = list(incoming_values[field_name])
+                elif field_name == 'quantity':
+                    value = canonical.exact_quantity
+                elif field_name == 'avg_cost' and incoming_values[field_name] is not None:
+                    value = Decimal(str(incoming_values[field_name]))
+                else:
+                    value = incoming_values[field_name]
+                setattr(desired, field_name, value)
+                if field_name == 'avg_cost':
+                    desired._avg_cost_from_float = False
         return HoldingTarget.from_holdings(
             base=base,
             target=desired,
@@ -918,16 +987,21 @@ class HoldingsRepository:
                     owned.add(optional_field)
             if canonical.tag:
                 owned.add('tag')
+            projected = self._feishu_projected_holding(canonical)
             return self._apply_holding_target(HoldingTarget.from_holdings(
                 base=None,
-                target=canonical,
+                target=projected,
                 owned_fields=owned,
             ))
+        self._assert_feishu_quantity_precision(
+            canonical.exact_quantity,
+            canonical.quantity,
+        )
         is_cash_like = base.asset_type in {AssetType.CASH, AssetType.MMF}
         quantity = (
-            self._quantize_money(base.quantity + canonical.quantity)
+            self._quantize_money(base.exact_quantity + canonical.exact_quantity)
             if is_cash_like
-            else base.quantity + canonical.quantity
+            else base.exact_quantity + canonical.exact_quantity
         )
         desired = canonical_holding(base)
         desired.quantity = quantity
@@ -993,7 +1067,7 @@ class HoldingsRepository:
             identity = HoldingIdentity.from_holding(incoming)
             working = working_by_identity.get(identity)
             if working is None:
-                working_by_identity[identity] = canonical_holding(incoming)
+                working_by_identity[identity] = self._feishu_projected_holding(incoming)
                 owned = set(HOLDING_REQUIRED_VALUE_FIELDS)
                 for optional_field in ('avg_cost', 'asset_class', 'industry', 'contract_multiplier'):
                     if getattr(incoming, optional_field) is not None:
@@ -1007,21 +1081,30 @@ class HoldingsRepository:
             owned = owned_by_identity.setdefault(identity, set())
             if mode == 'replace':
                 if 'quantity' in explicit:
-                    working.quantity = incoming.quantity
+                    working.quantity = incoming.exact_quantity
                     owned.add('quantity')
                 if 'avg_cost' in explicit:
-                    working.avg_cost = incoming.avg_cost
+                    working.avg_cost = (
+                        Decimal(str(incoming.avg_cost))
+                        if incoming.avg_cost is not None
+                        else None
+                    )
+                    working._avg_cost_from_float = False
                     owned.add('avg_cost')
                 if incoming.asset_type == AssetType.OPTION and 'contract_multiplier' in explicit:
                     working.contract_multiplier = incoming.contract_multiplier
                     owned.add('contract_multiplier')
             else:
                 if 'quantity' in explicit:
+                    self._assert_feishu_quantity_precision(
+                        incoming.exact_quantity,
+                        incoming.quantity,
+                    )
                     is_cash_like = working.asset_type in {AssetType.CASH, AssetType.MMF}
                     working.quantity = (
-                        self._quantize_money(working.quantity + incoming.quantity)
+                        self._quantize_money(working.exact_quantity + incoming.exact_quantity)
                         if is_cash_like
-                        else working.quantity + incoming.quantity
+                        else working.exact_quantity + incoming.exact_quantity
                     )
                     owned.add('quantity')
             if (
@@ -1042,6 +1125,8 @@ class HoldingsRepository:
                 owned_fields=owned_by_identity[identity],
             ))
         targets.sort(key=lambda item: item.identity)
+        for target in targets:
+            self._assert_feishu_target_precision(target)
 
         # Bind the batch to a second fresh base check immediately before the
         # first transport mutation.  No cache participates in this decision.

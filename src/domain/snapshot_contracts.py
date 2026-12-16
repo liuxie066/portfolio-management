@@ -8,11 +8,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 import hashlib
 import json
 from typing import Any, Iterable, Mapping, Optional
 
+from src.domain.holding_values import canonical_holding_number
 from src.snapshot_models import HoldingSnapshot
 from src.models import FUTU_PENDING_ASSET_ID
 
@@ -22,7 +23,7 @@ SNAPSHOT_DIGEST_VERSION = "pm.holdings_snapshot.v2"
 SNAPSHOT_EXACT_SET_VERSION = "pm.holdings_snapshot.exact_set.v1"
 SNAPSHOT_WRITE_AUTHORITY_VERSION = "pm.holdings_snapshot.write_authority.v1"
 SNAPSHOT_BUSINESS_KEY_FIELDS = ("as_of", "account", "asset_id", "broker")
-QUANTITY_QUANT = Decimal("0.00000001")
+QUANTITY_QUANT = Decimal("0.000000000001")
 MONEY_QUANT = Decimal("0.01")
 NAV_QUANT = Decimal("0.000001")
 WEIGHT_QUANT = Decimal("0.000001")
@@ -44,29 +45,56 @@ def finite_decimal(value: Any, *, field: str) -> Decimal:
 
 
 def normalize_quantity(value: Any, *, field: str = "quantity") -> Decimal:
-    """Normalize quantity exactly once at the persisted quantity precision."""
+    """Normalize quantity exactly once at the persisted 12-decimal quantity precision."""
 
-    return finite_decimal(value, field=field).quantize(
-        QUANTITY_QUANT,
-        rounding=ROUND_HALF_UP,
-    )
+    with localcontext() as ctx:
+        ctx.prec = 80
+        return finite_decimal(value, field=field).quantize(
+            QUANTITY_QUANT,
+            rounding=ROUND_HALF_UP,
+        )
+
+
+def exact_holding_quantity(holding: Any) -> Any:
+    """Return exact Decimal quantity from Holding/SQLite state when present, else holding.quantity."""
+
+    exact_qty = getattr(holding, "_exact_quantity", None)
+    if exact_qty is not None:
+        return exact_qty
+    state = getattr(holding, "_exact_decimal_state", None)
+    if isinstance(state, Mapping) and state.get("quantity") is not None:
+        return Decimal(str(state["quantity"]))
+    return getattr(holding, "quantity", None)
+
+
+def exact_holding_avg_cost(holding: Any) -> Any:
+    """Return exact Decimal avg_cost from Holding/SQLite state when present, else holding.avg_cost."""
+
+    exact_avg = getattr(holding, "_exact_avg_cost", None)
+    if exact_avg is not None:
+        return exact_avg
+    if getattr(holding, "avg_cost", None) is None:
+        return None
+    state = getattr(holding, "_exact_decimal_state", None)
+    if isinstance(state, Mapping) and "avg_cost" in state:
+        raw = state["avg_cost"]
+        return Decimal(str(raw)) if raw is not None else None
+    return getattr(holding, "avg_cost", None)
 
 
 def quantize_money(value: Any) -> Decimal:
-    return finite_decimal(value, field="market_value_cny").quantize(
-        MONEY_QUANT,
-        rounding=ROUND_HALF_UP,
-    )
+    with localcontext() as ctx:
+        ctx.prec = 80
+        return finite_decimal(value, field="market_value_cny").quantize(
+            MONEY_QUANT,
+            rounding=ROUND_HALF_UP,
+        )
 
 
 def canonical_decimal(value: Optional[Decimal]) -> Optional[str]:
     if value is None:
         return None
-    if value == 0:
-        return "0"
-    if value == value.to_integral():
-        return str(value.quantize(Decimal("1")))
-    return format(value.normalize(), "f")
+    return canonical_holding_number(value)
 
 
 def canonical_json(value: Any) -> str:
@@ -97,15 +125,16 @@ def snapshot_row_payload(snapshot: HoldingSnapshot) -> dict[str, Any]:
     payload = snapshot.model_dump(mode="python", exclude={"record_id"})
     if payload["contract_multiplier"] is None:
         del payload["contract_multiplier"]
-    for field_name in (
-        "quantity",
-        "price",
-        "cny_price",
-        "market_value_cny",
-        "avg_cost",
-    ):
+    exact_map = {
+        "quantity": snapshot.exact_quantity,
+        "price": snapshot.exact_price,
+        "cny_price": snapshot.exact_cny_price,
+        "market_value_cny": snapshot.exact_market_value_cny,
+        "avg_cost": snapshot.exact_avg_cost,
+    }
+    for field_name, exact_value in exact_map.items():
         payload[field_name] = _optional_snapshot_number(
-            payload[field_name],
+            exact_value,
             field=field_name,
         )
     return payload
@@ -177,11 +206,17 @@ def _assert_snapshot_scope(snapshot: Any, *, account: str, as_of: str) -> None:
         )
 
 
-def _snapshot_with_record_payload(snapshot: Any) -> dict[str, Any]:
+def snapshot_exact_record_payload(snapshot: HoldingSnapshot) -> dict[str, Any]:
+    """Canonical full persisted snapshot row including record_id with exact Decimal text."""
+
     return {
         "record_id": str(snapshot.record_id or "") or None,
         **snapshot_row_payload(snapshot),
     }
+
+
+def _snapshot_with_record_payload(snapshot: Any) -> dict[str, Any]:
+    return snapshot_exact_record_payload(snapshot)
 
 
 def _snapshot_from_payload(payload: Mapping[str, Any]) -> Any:
@@ -409,6 +444,65 @@ class SnapshotExactSetPlan:
                     f"obsolete snapshot row changed before deletion: {key}"
                 )
             deletes.append(str(current_row.record_id))
+
+        return SnapshotSetActions(
+            creates=tuple(creates),
+            updates=tuple(updates),
+            deletes=tuple(deletes),
+            unchanged=unchanged,
+        )
+
+    def exact_before_actions(self, current: Iterable[Any]) -> SnapshotSetActions:
+        """Require current rows to match ``self.before`` identically, then compute diff to desired.
+
+        Unlike ``residual_actions`` (which permits crash-recovery replay of partially
+        applied target rows), atomic initial/overwrite commits must abort on ANY
+        drift from the planned ``before`` set — including a pre-inserted row that
+        happens to match ``desired`` or an obsolete row that disappeared before commit.
+        """
+        current_rows = tuple(current)
+        self._validate_rows(current_rows, require_record_id=True, label="current")
+        before_by_key = self._rows_by_key(self.before)
+        current_by_key = self._rows_by_key(current_rows)
+
+        if set(current_by_key) != set(before_by_key):
+            added = sorted(set(current_by_key) - set(before_by_key))
+            removed = sorted(set(before_by_key) - set(current_by_key))
+            raise SnapshotSetConflictError(
+                "holdings_snapshot baseline drifted from planned before set: "
+                f"added={added}, removed={removed}"
+            )
+
+        for key in sorted(before_by_key):
+            before_row = before_by_key[key]
+            current_row = current_by_key[key]
+            if current_row.record_id != before_row.record_id:
+                raise SnapshotSetConflictError(
+                    f"bound snapshot record_id changed: {key}"
+                )
+            if snapshot_row_payload(current_row) != snapshot_row_payload(before_row):
+                raise SnapshotSetConflictError(
+                    f"bound snapshot row drifted from planned before state: {key}"
+                )
+
+        desired_by_key = self._rows_by_key(self.desired)
+        creates: list[Any] = []
+        updates: list[tuple[str, Any]] = []
+        deletes: list[str] = []
+        unchanged = 0
+
+        for key in sorted(desired_by_key):
+            desired = desired_by_key[key]
+            current_row = current_by_key.get(key)
+            if current_row is None:
+                creates.append(desired)
+            elif snapshot_row_payload(current_row) == snapshot_row_payload(desired):
+                unchanged += 1
+            else:
+                updates.append((str(current_row.record_id), desired))
+
+        for key in sorted(set(before_by_key) - set(desired_by_key)):
+            deletes.append(str(current_by_key[key].record_id))
 
         return SnapshotSetActions(
             creates=tuple(creates),
@@ -673,10 +767,12 @@ class NormalizedValuationRow:
             self.asset_type != "option" and (price == 0 or cny_price == 0)
         ) or ((price == 0) != (cny_price == 0)):
             raise ValueError("invalid price or cny_price for valuation")
-        expected = (quantity * cny_price * (self.contract_multiplier or 1)).quantize(
-            MONEY_QUANT,
-            rounding=ROUND_HALF_UP,
-        )
+        with localcontext() as ctx:
+            ctx.prec = 80
+            expected = (quantity * cny_price * (self.contract_multiplier or 1)).quantize(
+                MONEY_QUANT,
+                rounding=ROUND_HALF_UP,
+            )
         if market_value != expected:
             raise ValueError(
                 "normalized valuation row replay mismatch: "
@@ -702,7 +798,7 @@ class NormalizedValuationRow:
             raise ValueError(
                 f"normalized holding account mismatch: {row_account} != {account}"
             )
-        quantity = normalize_quantity(getattr(holding, "quantity", None))
+        quantity = normalize_quantity(exact_holding_quantity(holding))
         if quantity == 0:
             raise ValueError("zero quantity rows must be excluded before normalization")
 
@@ -719,12 +815,14 @@ class NormalizedValuationRow:
         else:
             price_decimal = finite_decimal(price, field="price")
             cny_price_decimal = finite_decimal(cny_price, field="cny_price")
-            market_value = (quantity * cny_price_decimal * (multiplier or 1)).quantize(
-                MONEY_QUANT,
-                rounding=ROUND_HALF_UP,
-            )
+            with localcontext() as ctx:
+                ctx.prec = 80
+                market_value = (quantity * cny_price_decimal * (multiplier or 1)).quantize(
+                    MONEY_QUANT,
+                    rounding=ROUND_HALF_UP,
+                )
 
-        avg_cost_raw = getattr(holding, "avg_cost", None)
+        avg_cost_raw = exact_holding_avg_cost(holding)
         avg_cost = (
             finite_decimal(avg_cost_raw, field="avg_cost")
             if avg_cost_raw is not None
@@ -836,14 +934,14 @@ class NormalizedValuationRow:
             account=self.account,
             asset_id=self.asset_id,
             broker=self.broker,
-            quantity=float(self.quantity),
+            quantity=self.quantity,
             currency=self.currency,
-            price=float(self.price),
-            cny_price=float(self.cny_price),
-            market_value_cny=float(self.market_value_cny),
+            price=self.price,
+            cny_price=self.cny_price,
+            market_value_cny=self.market_value_cny,
             dedup_key=dedup_key,
             asset_name=self.asset_name or None,
-            avg_cost=float(self.avg_cost) if self.avg_cost is not None else None,
+            avg_cost=self.avg_cost,
             source="record_nav",
             contract_multiplier=self.contract_multiplier,
         )
@@ -1317,7 +1415,7 @@ class NormalizedValuationSnapshot:
         rows: list[NormalizedValuationRow] = []
         excluded: list[str] = []
         for holding in list(getattr(valuation, "holdings", None) or []):
-            quantity = normalize_quantity(getattr(holding, "quantity", None))
+            quantity = normalize_quantity(exact_holding_quantity(holding))
             key = ":".join(
                 (
                     account,

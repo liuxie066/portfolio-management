@@ -1,7 +1,7 @@
 """Shared SQLite connection, schema, and migration for operation state."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 import sqlite3
@@ -10,6 +10,7 @@ from typing import Iterator
 from typing import Optional
 
 from src import config
+from src.process_lock import host_quiesce_shared, resolve_quiesce_data_dir
 from src.time_utils import bj_now_naive
 
 from ._schema import (
@@ -30,10 +31,12 @@ class OperationStateBase:
         *,
         now_factory: Optional[Callable[[], datetime]] = None,
         read_only: bool = False,
+        data_dir: Optional[str | Path] = None,
     ):
         self.db_path = self.resolve_db_path(db_path)
         self.now_factory = now_factory or bj_now_naive
         self.read_only = read_only
+        self._explicit_data_dir = Path(data_dir).expanduser() if data_dir is not None else None
         if read_only:
             return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -72,32 +75,41 @@ class OperationStateBase:
             data_dir = Path(__file__).resolve().parents[3] / data_dir
         return data_dir / "pm_operation_state.sqlite3"
 
+    def _quiesce_data_dir(self) -> Path:
+        return resolve_quiesce_data_dir(self.db_path.parent, data_dir=self._explicit_data_dir)
+
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        target = f"{self.db_path.as_uri()}?mode=ro" if self.read_only else self.db_path
-        conn = sqlite3.connect(target, timeout=10, uri=self.read_only)
-        try:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout = 10000")
-            if not self.read_only:
-                conn.execute("PRAGMA journal_mode = WAL")
-            with conn:
-                yield conn
-        finally:
-            conn.close()
+        quiesce_cm = (
+            nullcontext()
+            if self.read_only
+            else host_quiesce_shared(data_dir=self._quiesce_data_dir())
+        )
+        with quiesce_cm:
+            target = f"{self.db_path.as_uri()}?mode=ro" if self.read_only else self.db_path
+            conn = sqlite3.connect(target, timeout=10, uri=self.read_only)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout = 10000")
+                if not self.read_only:
+                    conn.execute("PRAGMA journal_mode = WAL")
+                with conn:
+                    yield conn
+            finally:
+                conn.close()
 
     @contextmanager
     def _connect_inbox_accept(self) -> Iterator[sqlite3.Connection]:
         """Open the pre-initialized inbox with a bounded receiver lock wait."""
-
-        conn = sqlite3.connect(self.db_path, timeout=1)
-        try:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout = 1000")
-            with conn:
-                yield conn
-        finally:
-            conn.close()
+        with host_quiesce_shared(data_dir=self._quiesce_data_dir(), timeout=1.0):
+            conn = sqlite3.connect(self.db_path, timeout=1)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout = 1000")
+                with conn:
+                    yield conn
+            finally:
+                conn.close()
 
     def _initialize(self) -> None:
         with self._connect() as conn:

@@ -95,6 +95,7 @@ class RawHoldingRecord:
     raw_fields: Mapping[str, Any]
     source: str = "feishu"
     fetched_at: Optional[datetime] = None
+    row_version: Optional[int] = None
 
     def canonical_fields(self) -> dict[str, Any]:
         return {str(key): value for key, value in self.raw_fields.items()}

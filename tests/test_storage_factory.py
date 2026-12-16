@@ -45,7 +45,6 @@ from src.storage import (
     AccountSourcesDiscovery,
     FeishuBackendRequiredError,
     PortfolioStorageProtocol,
-    StorageBackendNotImplementedError,
     UnsupportedStorageOperationError,
     create_storage,
 )
@@ -291,10 +290,22 @@ def test_create_storage_default_feishu_and_rejects_unimplemented_sqlite_and_blan
 
     # Empty string env behaves as unset -> preserves config.yaml 'sqlite'.
     monkeypatch.setenv("PM_STORAGE_BACKEND", "")
+    monkeypatch.setenv("PM_DATA_DIR", str(tmp_path))
     assert config.get_storage_backend() == "sqlite"
-    with pytest.raises(StorageBackendNotImplementedError) as exc_info:
+    with pytest.raises(RuntimeError, match="not initialized"):
         create_storage()
-    assert exc_info.value.code == "STORAGE_BACKEND_NOT_IMPLEMENTED"
+    assert not (tmp_path / "portfolio.sqlite3").exists()
+
+    from src.storage.sqlite.backup import init_sqlite_storage
+
+    init_sqlite_storage(cutover_date="2026-01-01", data_dir=tmp_path, confirm=True)
+    sqlite_storage = create_storage()
+    from src.storage.sqlite import SqliteStorage
+
+    assert isinstance(sqlite_storage, SqliteStorage)
+    assert isinstance(sqlite_storage, PortfolioStorageProtocol)
+    assert sqlite_storage.backend_name == "sqlite"
+    assert sqlite_storage.supports_atomic_nav_snapshot is True
 
     # Explicit whitespace / empty backend argument is rejected uniformly.
     for bad_arg in ("", "   ", "mysql"):
@@ -341,10 +352,17 @@ def test_skill_api_multi_account_hot_cache_invalidation_and_init_db_contracts(tm
     assert skill_api.get_skill("lx").storage is feishu_peer
 
     monkeypatch.setenv("PM_STORAGE_BACKEND", "sqlite")
-    with pytest.raises(StorageBackendNotImplementedError):
-        skill_api.get_skill("lx")
-    with pytest.raises(StorageBackendNotImplementedError):
-        skill_api.get_skill("new_acct")
+    monkeypatch.setenv("PM_DATA_DIR", str(tmp_path))
+    from src.storage.sqlite import SqliteStorage
+    from src.storage.sqlite.backup import init_sqlite_storage
+
+    init_sqlite_storage(cutover_date="2026-01-01", data_dir=tmp_path, confirm=True)
+
+    switched_lx = skill_api.get_skill("lx")
+    switched_new = skill_api.get_skill("new_acct")
+    assert isinstance(switched_lx.storage, SqliteStorage)
+    assert switched_new.storage is switched_lx.storage
+    assert not hasattr(switched_lx.storage, "client")
 
     # Finding 06: init_db must fail before any cash write when initialize is absent, fails, or backend is unknown.
     no_init_sqlite = SimpleNamespace(

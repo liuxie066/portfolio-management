@@ -10,6 +10,7 @@ from src.asset_utils import normalize_code
 from src.domain.snapshot_contracts import (
     NormalizedValuationRow,
     NormalizedValuationSnapshot,
+    exact_holding_quantity,
     normalize_quantity,
 )
 from src.models import AssetType, PortfolioValuation, FUTU_PENDING_ASSET_ID
@@ -175,7 +176,7 @@ class ValuationService:
 
         for holding in account_holdings:
             holding_code = str(holding.asset_id).strip()
-            quantity_dec = normalize_quantity(holding.quantity)
+            quantity_dec = normalize_quantity(exact_holding_quantity(holding))
             if quantity_dec == 0:
                 excluded_zero_keys.append(
                     ":".join(

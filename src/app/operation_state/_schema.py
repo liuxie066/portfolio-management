@@ -1,6 +1,13 @@
 """Operation state SQLite schema: DDL, migrations, and version bookkeeping."""
 
+from functools import lru_cache
 import sqlite3
+from typing import Any
+
+from src.storage.sqlite.schema import (
+    snapshot_sqlite_schema,
+    verify_sqlite_schema_matches,
+)
 
 from ._holding_monitor_mixin import initialize_holding_monitor_schema
 
@@ -284,4 +291,37 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
     if "cancelled" not in columns:
         conn.execute("ALTER TABLE futu_mmf_transfer_observations ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0")
     initialize_holding_monitor_schema(conn)
+
+
+@lru_cache(maxsize=1)
+def _expected_operation_schema() -> dict[str, Any]:
+    ref_conn = sqlite3.connect(":memory:")
+    try:
+        initialize_schema(ref_conn)
+        return snapshot_sqlite_schema(ref_conn)
+    finally:
+        ref_conn.close()
+
+
+def verify_operation_state_schema_readonly(
+    conn: sqlite3.Connection,
+    label: str = "pm_operation_state.sqlite3",
+) -> dict[str, str]:
+    """Verify tables, column affinities/constraints/defaults, indexes, unique constraints, and version metadata read-only."""
+    expected = _expected_operation_schema()
+    actual = snapshot_sqlite_schema(conn)
+    verify_sqlite_schema_matches(actual, expected, label=label)
+
+    meta_rows = {
+        str(row[0]): str(row[1])
+        for row in conn.execute("SELECT key, value FROM operation_meta").fetchall()
+    }
+    if (
+        meta_rows.get("schema_version") != SCHEMA_VERSION
+        or meta_rows.get("holdings_workflow_schema_version") != HOLDINGS_WORKFLOW_SCHEMA_VERSION
+        or meta_rows.get("cash_flow_event_schema_version") != CASH_FLOW_EVENT_SCHEMA_VERSION
+        or meta_rows.get("holding_change_monitor_schema_version") != HOLDING_MONITOR_SCHEMA_VERSION
+    ):
+        raise RuntimeError(f"{label} schema_version metadata mismatch: {meta_rows}")
+    return meta_rows
 

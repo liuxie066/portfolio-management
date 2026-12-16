@@ -10,6 +10,7 @@ from ._json import canonical_json as _canonical_json
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 from src.domain.holdings import RawHoldingRecord
+from src.domain.snapshot_contracts import exact_holding_avg_cost, exact_holding_quantity
 from src.models import Holding
 from src.process_lock import account_lock_key, holdings_observation_lock, process_lock
 
@@ -114,10 +115,21 @@ class FrozenHoldingRow:
     created_at: Optional[str]
     updated_at: Optional[str]
     contract_multiplier: Optional[int] = None
+    exact_quantity: Optional[str] = None
+    exact_avg_cost: Optional[str] = None
+    row_version: Optional[int] = None
 
     @classmethod
     def from_holding(cls, holding: Holding) -> "FrozenHoldingRow":
         payload = holding.model_dump(mode="json")
+        exact_qty = exact_holding_quantity(holding)
+        exact_avg = exact_holding_avg_cost(holding)
+        exact_state = getattr(holding, "_exact_decimal_state", None)
+        row_version = (
+            int(exact_state["row_version"])
+            if isinstance(exact_state, Mapping) and exact_state.get("row_version") is not None
+            else None
+        )
         return cls(
             record_id=payload.get("record_id"),
             asset_id=str(payload["asset_id"]),
@@ -154,6 +166,9 @@ class FrozenHoldingRow:
                 else None
             ),
             contract_multiplier=holding.contract_multiplier,
+            exact_quantity=_canonical_number(exact_qty) if exact_qty is not None else None,
+            exact_avg_cost=_canonical_number(exact_avg) if exact_avg is not None else None,
+            row_version=row_version,
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -178,7 +193,27 @@ class FrozenHoldingRow:
         }
 
     def to_holding(self) -> Holding:
-        return Holding(**self.as_dict())
+        data = self.as_dict()
+        if self.exact_quantity is not None:
+            data["quantity"] = Decimal(self.exact_quantity)
+        if self.exact_avg_cost is not None:
+            data["avg_cost"] = Decimal(self.exact_avg_cost)
+        holding = Holding(**data)
+        if self.exact_quantity is not None:
+            holding._quantity_from_float = False
+        if self.exact_avg_cost is not None:
+            holding._avg_cost_from_float = False
+        if self.row_version is not None:
+            holding._exact_decimal_state = {
+                "quantity": (
+                    self.exact_quantity
+                    if self.exact_quantity is not None
+                    else _canonical_number(self.quantity)
+                ),
+                "avg_cost": self.exact_avg_cost,
+                "row_version": int(self.row_version),
+            }
+        return holding
 
 
 @dataclass(frozen=True)
@@ -257,8 +292,12 @@ class ValidatedHoldingsSnapshot:
         normalized_facts = []
         for row in rows:
             normalized = row.as_dict()
-            normalized["quantity"] = _canonical_number(row.quantity)
-            normalized["avg_cost"] = _canonical_number(row.avg_cost)
+            normalized["quantity"] = _canonical_number(
+                row.exact_quantity if row.exact_quantity is not None else row.quantity
+            )
+            normalized["avg_cost"] = _canonical_number(
+                row.exact_avg_cost if row.exact_avg_cost is not None else row.avg_cost
+            )
             normalized_facts.append(normalized)
         return cls(
             account=account,

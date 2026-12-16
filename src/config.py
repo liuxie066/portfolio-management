@@ -937,6 +937,7 @@ def validate_deploy_config(
             )
 
     required_keys: list[str] = []
+    sqlite_diagnostics: dict[str, Any] = {}
     if feishu_storage_active:
         for key in REQUIRED_DAILY_JOB_KEYS:
             require_key(key, strict_str=key in _STRICT_FEISHU_CREDENTIAL_KEYS)
@@ -945,9 +946,11 @@ def validate_deploy_config(
                 require_key(key, strict_str=True)
     else:
         raw_sqlite_path = get("storage.sqlite.path")
+        sqlite_path_valid = True
         if raw_sqlite_path not in (None, ""):
             path_text = str(raw_sqlite_path).strip()
             if not path_text or "\x00" in path_text:
+                sqlite_path_valid = False
                 issues.append(
                     {
                         "key": "storage.sqlite.path",
@@ -955,6 +958,34 @@ def validate_deploy_config(
                         "env": ENV_MAP.get("storage.sqlite.path"),
                     }
                 )
+        if sqlite_path_valid:
+            sqlite_path = get_sqlite_db_path()
+            sqlite_diagnostics["sqlite_db_path"] = str(sqlite_path)
+            sqlite_diagnostics["sqlite_db_exists"] = sqlite_path.exists()
+            if sqlite_path.exists():
+                if sqlite_path.is_dir():
+                    issues.append(
+                        {
+                            "key": "storage.sqlite.path",
+                            "error": f"SQLite database path is a directory: {sqlite_path}",
+                            "env": ENV_MAP.get("storage.sqlite.path"),
+                        }
+                    )
+                else:
+                    try:
+                        from src.storage.sqlite.migrations import verify_schema_readonly
+
+                        verified = verify_schema_readonly(sqlite_path)
+                        sqlite_diagnostics["sqlite_schema_version"] = verified["schema_version"]
+                        sqlite_diagnostics["sqlite_write_seq"] = verified["write_seq"]
+                    except Exception as exc:
+                        issues.append(
+                            {
+                                "key": "storage.sqlite.path",
+                                "error": f"SQLite database verification failed: {exc}",
+                                "env": ENV_MAP.get("storage.sqlite.path"),
+                            }
+                        )
         if notifications_enabled:
             for key in REQUIRED_AGENT_MESSAGE_KEYS:
                 require_key(key, strict_str=True)
@@ -1143,6 +1174,7 @@ def validate_deploy_config(
         "config_format": get_config_file().suffix.lower().lstrip(".") or "yaml",
         "config_file_exists": get_config_file().exists(),
         "storage_backend": storage_backend,
+        **sqlite_diagnostics,
         "notifications_feishu_enabled": notifications_enabled if notifications_valid else None,
         "issues": issues,
         "warnings": warnings,

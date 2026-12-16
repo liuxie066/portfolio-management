@@ -17,6 +17,12 @@ class SnapshotsMixin:
             self._snapshots_repository = repo
         return repo
 
+    def project_holding_snapshot(
+        self,
+        snapshot: HoldingSnapshot,
+    ) -> HoldingSnapshot:
+        return self.snapshots.project_holding_snapshot(snapshot)
+
     def batch_upsert_holding_snapshots(
         self,
         snapshots: List[HoldingSnapshot],

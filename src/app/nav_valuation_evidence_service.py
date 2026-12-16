@@ -15,6 +15,7 @@ from src.domain.snapshot_contracts import (
     NormalizedValuationSnapshot,
     digest_payload,
 )
+from src.process_lock import host_quiesce_shared, resolve_quiesce_data_dir
 
 
 EVIDENCE_VERSION = "pm.nav_valuation_evidence.v1"
@@ -202,29 +203,30 @@ class NavValuationEvidenceStore:
             expected_digest=digest,
         )
         path = self._path(account=account, nav_date=nav_date, digest=digest)
-        path.parent.mkdir(parents=True, exist_ok=True)
         encoded = json.dumps(
             artifact,
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
-        try:
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            existing = path.read_bytes()
-            if existing != encoded:
-                raise FileExistsError("NAV valuation evidence digest collision")
-        else:
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(encoded)
-                handle.flush()
-                os.fsync(handle.fileno())
-            directory = os.open(path.parent, os.O_RDONLY)
+        with host_quiesce_shared(data_dir=resolve_quiesce_data_dir(self.root.parent)):
+            path.parent.mkdir(parents=True, exist_ok=True)
             try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+                descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                existing = path.read_bytes()
+                if existing != encoded:
+                    raise FileExistsError("NAV valuation evidence digest collision")
+            else:
+                with os.fdopen(descriptor, "wb") as handle:
+                    handle.write(encoded)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                directory = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
         return {
             "valuation_ref": reference,
             "artifact_digest": digest,

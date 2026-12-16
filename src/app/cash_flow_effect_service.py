@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import getpass
+import inspect
 import socket
 import uuid
 from collections import defaultdict
@@ -40,6 +41,7 @@ from .cash_flow_effect_store import (
     UNRESOLVED_STATES,
     CashFlowEffectStore,
     sha256_json,
+    verify_effect_source_digest,
 )
 from .compensation_service import CompensationService
 from .futu_sync_evidence import FutuSyncEvidenceStore
@@ -160,15 +162,63 @@ class CashFlowEffectService:
             "local_username": getpass.getuser(),
         }
 
+    @staticmethod
+    def _exchange_rate_text(value: Decimal) -> str:
+        # Preserve exact Decimal digits while matching historical float-backed
+        # canonical formatting (e.g. 1 -> "1.0", 7.20 -> "7.2") so existing
+        # cash_flow_effects source_hash digests remain stable across backends.
+        text = format(value, "f")
+        if "." in text:
+            text = text.rstrip("0")
+            if text.endswith("."):
+                text += "0"
+            return text
+        return f"{text}.0"
+
+    @staticmethod
+    def _flow_record_id(flow: Any) -> str:
+        return str(getattr(flow, "record_id", None) or "")
+
+    @staticmethod
+    def _flow_account(flow: Any) -> str:
+        if isinstance(flow, RawCashFlowRecord):
+            return str(flow.raw_fields.get("account") or "")
+        return str(getattr(flow, "account", None) or "")
+
+    @staticmethod
+    def load_authoritative_cash_flows(storage: Any) -> list[Any]:
+        # Prefer raw exact cash-flow records so high-precision Decimal exchange
+        # rates and amounts are validated directly via CompletedCashFlowFacts
+        # without lossy float projection through CashFlow.
+        storage_dict = getattr(storage, "__dict__", {})
+        if "get_cash_flows" not in storage_dict or "get_raw_cash_flows" in storage_dict:
+            get_raw = getattr(storage, "get_raw_cash_flows", None)
+            if callable(get_raw):
+                try:
+                    sig = inspect.signature(get_raw)
+                    account_param = sig.parameters.get("account")
+                    can_read_all = (
+                        account_param is None
+                        or account_param.default is not inspect.Parameter.empty
+                    )
+                except (TypeError, ValueError):
+                    can_read_all = True
+                if can_read_all:
+                    return list(get_raw())
+        return list(storage.get_cash_flows())
+
+    def _load_authoritative_cash_flows(self) -> list[Any]:
+        return self.load_authoritative_cash_flows(self.storage)
+
     @classmethod
-    def source_from_cash_flow(cls, flow: CashFlow) -> Dict[str, Any]:
-        facts = CompletedCashFlowFacts.require(
-            RawCashFlowRecord.from_cash_flow(flow)
-        )
-        if not flow.record_id:
+    def source_from_cash_flow_facts(
+        cls,
+        facts: CompletedCashFlowFacts,
+    ) -> Dict[str, Any]:
+        if not facts.record_id:
             raise ValueError("cash_flow record_id is required")
         return {
-            "record_id": str(flow.record_id),
+            "record_id": str(facts.record_id),
             "flow_date": facts.flow_date.isoformat(),
             "account": facts.account,
             "broker": facts.broker,
@@ -176,7 +226,7 @@ class CashFlowEffectService:
             "flow_type": facts.flow_type,
             "signed_amount": cls._money(facts.amount),
             "cny_amount": cls._money(facts.cny_amount),
-            "exchange_rate": format(facts.exchange_rate, "f"),
+            "exchange_rate": cls._exchange_rate_text(facts.exchange_rate),
             "dedup_key": facts.dedup_key,
             "source": facts.source,
             "remark": facts.remark,
@@ -184,7 +234,42 @@ class CashFlowEffectService:
         }
 
     @classmethod
-    def _raw_source(cls, flow: CashFlow) -> Dict[str, Any]:
+    def source_from_cash_flow(
+        cls,
+        flow: CashFlow | RawCashFlowRecord | CompletedCashFlowFacts,
+    ) -> Dict[str, Any]:
+        if isinstance(flow, CompletedCashFlowFacts):
+            facts = flow
+        elif isinstance(flow, RawCashFlowRecord):
+            facts = CompletedCashFlowFacts.require(flow)
+        else:
+            facts = CompletedCashFlowFacts.require(
+                RawCashFlowRecord.from_cash_flow(flow)
+            )
+        return cls.source_from_cash_flow_facts(facts)
+
+    @classmethod
+    def _raw_source(
+        cls,
+        flow: CashFlow | RawCashFlowRecord | CompletedCashFlowFacts,
+    ) -> Dict[str, Any]:
+        if isinstance(flow, RawCashFlowRecord):
+            fields = flow.canonical_fields()
+            return {
+                "record_id": str(flow.record_id or ""),
+                "flow_date": cls._source_value(fields.get("flow_date")),
+                "account": cls._source_value(fields.get("account")),
+                "broker": cls._source_value(fields.get("broker")),
+                "currency": cls._source_value(fields.get("currency")),
+                "flow_type": cls._source_value(fields.get("flow_type")),
+                "signed_amount": cls._source_value(fields.get("amount")),
+                "cny_amount": cls._source_value(fields.get("cny_amount")),
+                "exchange_rate": cls._source_value(fields.get("exchange_rate")),
+                "dedup_key": cls._source_value(fields.get("dedup_key")),
+                "source": cls._source_value(fields.get("source")),
+                "remark": cls._source_value(fields.get("remark")),
+                "updated_at": cls._source_value(fields.get("updated_at")),
+            }
         return {
             "record_id": str(flow.record_id or ""),
             "flow_date": cls._source_value(flow.flow_date),
@@ -211,7 +296,7 @@ class CashFlowEffectService:
             facts = CompletedCashFlowFacts.require(RawCashFlowRecord(
                 record_id=source["record_id"], raw_fields=fields,
             ))
-            return cls.source_from_cash_flow(facts.to_cash_flow()) == source
+            return cls.source_from_cash_flow_facts(facts) == source
         except (ValueError, TypeError, KeyError):
             return False
 
@@ -389,14 +474,14 @@ class CashFlowEffectService:
     def initialize_from_snapshot(
         self,
         *,
-        flows: list[CashFlow],
+        flows: list[Any],
         holdings: list[Holding],
     ) -> Dict[str, Any]:
         """Commit init baselines and the first scan from complete source reads."""
         self._current_flow_accounts_cache = {
-            str(flow.record_id or ""): str(flow.account or "")
+            self._flow_record_id(flow): self._flow_account(flow)
             for flow in flows
-            if flow.record_id
+            if self._flow_record_id(flow)
         }
         with process_lock("cash-flow-effects:scanner"):
             with self.store.transaction():
@@ -438,7 +523,7 @@ class CashFlowEffectService:
                     # Nonofficial scanner workflows retain their own complete
                     # source read. Official NAV gates pass the already-frozen
                     # run dataset and must not perform a second cash-flow read.
-                    flows = self.storage.get_cash_flows()
+                    flows = self._load_authoritative_cash_flows()
                 else:
                     if account is None:
                         raise ValueError(
@@ -452,14 +537,11 @@ class CashFlowEffectService:
                         raise ValueError(
                             "cash_flow_dataset blockers prevent effect scan"
                         )
-                    flows = [
-                        facts.to_cash_flow()
-                        for facts in cash_flow_dataset.completed_rows
-                    ]
+                    flows = list(cash_flow_dataset.completed_rows)
                 self._current_flow_accounts_cache = {
-                    str(flow.record_id or ""): str(flow.account or "")
+                    self._flow_record_id(flow): self._flow_account(flow)
                     for flow in flows
-                    if flow.record_id
+                    if self._flow_record_id(flow)
                 }
                 holdings = self.storage.get_cash_holdings_fresh(account=account)
                 with self.store.transaction():
@@ -533,7 +615,7 @@ class CashFlowEffectService:
 
         for flow in flows:
             raw_source = self._raw_source(flow)
-            record_id = str(flow.record_id or "")
+            record_id = self._flow_record_id(flow)
             if record_id:
                 seen_records.add(record_id)
             latest = self.store.get_latest_for_record(record_id)
@@ -545,7 +627,11 @@ class CashFlowEffectService:
                 continue
             try:
                 source = self.source_from_cash_flow(flow)
-                mode = "record_only" if flow.flow_date < cutover else "apply"
+                mode = (
+                    "record_only"
+                    if date.fromisoformat(source["flow_date"]) < cutover
+                    else "apply"
+                )
                 error = None
             except Exception as exc:
                 source = raw_source
@@ -556,6 +642,8 @@ class CashFlowEffectService:
                 "contract": HASH_CONTRACT_VERSION,
                 "source": source,
             })
+            if latest and latest["source_hash"] == source_hash:
+                self._verified_effect_source(latest)
             if (
                 latest and latest["state"] in {"applied", "record_only"}
                 and latest["source_hash"] == source_hash
@@ -618,9 +706,9 @@ class CashFlowEffectService:
                 continue
             if latest["record_id"] in seen_records:
                 continue
-            if (latest.get("source") or {}).get("deleted"):
+            previous_source = self._verified_effect_source(latest)
+            if previous_source.get("deleted"):
                 continue
-            previous_source = dict(latest.get("source") or {})
             deletion_source = {
                 **previous_source,
                 "deleted": True,
@@ -663,7 +751,7 @@ class CashFlowEffectService:
         changed += holding_changes
         digest_payload = {
             "cash_flows": sorted(
-                (str(flow.record_id), self._raw_source(flow)) for flow in flows
+                (self._flow_record_id(flow), self._raw_source(flow)) for flow in flows
             ),
             "cash_holdings": sorted(
                 (
@@ -777,9 +865,7 @@ class CashFlowEffectService:
         ):
             if effect["effect_kind"] != "cash_flow":
                 continue
-            source = effect.get("source")
-            if not isinstance(source, dict):
-                continue
+            source = self._verified_effect_source(effect)
             currency = str(source.get("currency") or "").upper()
             if currency not in CASH_ASSETS:
                 continue
@@ -787,11 +873,18 @@ class CashFlowEffectService:
                 CASH_ASSETS[currency], source["account"], source["broker"]
             )
             active_cash_flow_identities.add(identity)
-            try:
+            if effect["state"] == "blocked":
+                previous = self.store.get_previous_applied(effect["effect_id"])
+                if previous is not None:
+                    self._verified_effect_source(previous)
+                try:
+                    for _operation_source, delta in self._cash_flow_operations(effect):
+                        active_cash_flow_net[identity] += self._decimal(delta)
+                except (TypeError, ValueError):
+                    continue
+            else:
                 for _operation_source, delta in self._cash_flow_operations(effect):
                     active_cash_flow_net[identity] += self._decimal(delta)
-            except (TypeError, ValueError):
-                continue
         changed = 0
         changed_effect_ids: list[str] = []
         for identity in sorted(set(cash_holdings) | set(known)):
@@ -866,14 +959,20 @@ class CashFlowEffectService:
                 f"holding:{identity}",
                 effect_kind="cash_holding_external_change",
             )
+            existing_external_source = (
+                self._verified_effect_source(existing_external)
+                if existing_external is not None
+                else None
+            )
             source = {
                 "record_id": f"holding:{identity}",
                 "holding_identity": identity,
                 "holding_record_id": holding.record_id if holding else None,
                 "flow_date": (
                     existing_external["flow_date"]
-                    if existing_external
-                    and (existing_external.get("source") or {}).get("observed_hash")
+                    if existing_external is not None
+                    and existing_external_source is not None
+                    and existing_external_source.get("observed_hash")
                     == observed_hash
                     else bj_today().isoformat()
                 ),
@@ -1019,11 +1118,11 @@ class CashFlowEffectService:
 
     def _current_flow_accounts(self) -> dict[str, str]:
         if self._current_flow_accounts_cache is None:
-            flows = self.storage.get_cash_flows()
+            flows = self._load_authoritative_cash_flows()
             self._current_flow_accounts_cache = {
-                str(flow.record_id or ""): str(flow.account or "")
+                self._flow_record_id(flow): self._flow_account(flow)
                 for flow in flows
-                if flow.record_id
+                if self._flow_record_id(flow)
             }
         return self._current_flow_accounts_cache
 
@@ -1058,27 +1157,28 @@ class CashFlowEffectService:
         effect: Dict[str, Any],
     ) -> tuple[Dict[str, Any], str, str, Optional[str]]:
         """Read the authoritative source and persist a correction when it moved."""
+        verified_existing = self._verified_effect_source(effect)
         if effect["effect_kind"] != "cash_flow":
-            return effect["source"], effect["source_hash"], effect["mode"], None
+            return verified_existing, effect["source_hash"], effect["mode"], None
         # Never scope this read by the old account. A user may have corrected
         # the account on the same Feishu record.
-        flows = self.storage.get_cash_flows()
+        flows = self._load_authoritative_cash_flows()
         self._current_flow_accounts_cache = {
-            str(flow.record_id or ""): str(flow.account or "")
+            self._flow_record_id(flow): self._flow_account(flow)
             for flow in flows
-            if flow.record_id
+            if self._flow_record_id(flow)
         }
         current = next(
             (
                 flow
                 for flow in flows
-                if str(flow.record_id or "") == str(effect["record_id"])
+                if self._flow_record_id(flow) == str(effect["record_id"])
             ),
             None,
         )
         error: Optional[str] = None
         if current is None:
-            existing_source = dict(effect.get("source") or {})
+            existing_source = dict(verified_existing)
             source = (
                 existing_source
                 if existing_source.get("deleted")
@@ -1102,7 +1202,7 @@ class CashFlowEffectService:
                 source = self.source_from_cash_flow(current)
                 mode = (
                     "record_only"
-                    if current.flow_date < self.store.cutover_date
+                    if date.fromisoformat(source["flow_date"]) < self.store.cutover_date
                     else "apply"
                 )
                 event_type = "source_changed"
@@ -1338,19 +1438,46 @@ class CashFlowEffectService:
             str(source.get("currency") or "").upper(),
         )
 
+    @staticmethod
+    def _verified_effect_source(
+        effect: Dict[str, Any],
+        *,
+        require_digest: bool = True,
+    ) -> Dict[str, Any]:
+        if (
+            not require_digest
+            and "source_hash" not in effect
+            and "hash_contract_version" not in effect
+        ):
+            return dict(effect.get("source") or {})
+        return verify_effect_source_digest(
+            effect_id=str(effect.get("effect_id") or ""),
+            hash_contract_version=str(effect.get("hash_contract_version") or ""),
+            source_hash=str(effect.get("source_hash") or ""),
+            source_json=effect.get("source"),
+            row_columns=effect,
+        )
+
     def _cash_flow_operations(
         self,
         effect: Dict[str, Any],
-        source: Optional[Dict[str, Any]] = None,
+        *,
+        require_digest: bool = True,
     ) -> list[tuple[Dict[str, Any], Decimal]]:
         """Return deterministic deltas for every identity touched by a version."""
-        current_source = dict(source or effect.get("source") or {})
+        current_source = self._verified_effect_source(
+            effect,
+            require_digest=require_digest,
+        )
         current_amount = self._decimal(current_source.get("signed_amount") or "0")
         previous = self.store.get_previous_applied(effect["effect_id"])
         if not previous:
             return [(current_source, current_amount)]
 
-        previous_source = dict(previous.get("source") or {})
+        previous_source = self._verified_effect_source(
+            previous,
+            require_digest=require_digest,
+        )
         previous_amount = self._decimal(
             previous_source.get("signed_amount") or "0"
         )
@@ -1430,7 +1557,10 @@ class CashFlowEffectService:
                         "signed_amount": self._money(delta),
                         "flow_date": operation_source.get("flow_date"),
                     }
-                    for operation_source, delta in self._cash_flow_operations(effect)
+                    for operation_source, delta in self._cash_flow_operations(
+                        effect,
+                        require_digest=False,
+                    )
                     if operation_source.get("account") == account
                 ]
             except (TypeError, ValueError):
@@ -1580,13 +1710,25 @@ class CashFlowEffectService:
                 effect_kind="cash_holding_external_change",
             )
             external_baseline = None
-            if external and isinstance(external.get("source"), dict):
-                external_baseline = (external.get("source") or {}).get(
-                    "last_confirmed_amount"
-                )
-            baseline = external_baseline or (
-                (fingerprints.get(identity) or {}).get(
-                    "last_confirmed_amount"
+            if external is not None:
+                external_source = self._verified_effect_source(external)
+                if (
+                    external_source.get("holding_identity") is not None
+                    and external_source.get("holding_identity") != identity
+                ):
+                    raise ValueError(
+                        f"cash_holding_external_change holding_identity mismatch for "
+                        f"effect_id={external.get('effect_id')}: "
+                        f"expected={identity!r}, source={external_source.get('holding_identity')!r}"
+                    )
+                external_baseline = external_source.get("last_confirmed_amount")
+            baseline = (
+                external_baseline
+                if external_baseline is not None
+                else (
+                    (fingerprints.get(identity) or {}).get(
+                        "last_confirmed_amount"
+                    )
                 )
             )
             rows.append({
@@ -1656,7 +1798,7 @@ class CashFlowEffectService:
             raise ValueError("scheduled effect cannot be previewed")
         if effect["state"] not in {"pending", "blocked", "previewed", "stale"}:
             raise ValueError(f"effect cannot be previewed from state={effect['state']}")
-        source = dict(effect.get("source") or {})
+        source = self._verified_effect_source(effect)
         futu_sync = FutuSyncEvidenceStore()
         managed_futu = (
             source.get("broker") == FUTU_BROKER
@@ -1672,7 +1814,7 @@ class CashFlowEffectService:
                 else self._futu_cash_posting(source, futu_posting)
             )
         if effect["effect_kind"] == "cash_flow":
-            operations = self._cash_flow_operations(effect, source)
+            operations = self._cash_flow_operations(effect)
             operations = [
                 (operation, delta) for operation, delta in operations
                 if not (operation.get("broker") == FUTU_BROKER and futu_sync.manages_cash(operation["account"]))
@@ -2112,10 +2254,11 @@ class CashFlowEffectService:
             )
             raise ValueError("preview hash is stale; review and confirm again")
 
+        verified_source = self._verified_effect_source(effect)
         if effect["effect_kind"] == "cash_flow" and (recomputed["mode"] == "apply" or recomputed.get("futu_posting")):
             account = effect["account"]
             self._nav_history_cache.pop(account, None)
-            flow_date = date.fromisoformat(effect["source"]["flow_date"])
+            flow_date = date.fromisoformat(verified_source["flow_date"])
             if not self._previous_nav_is_final(account, flow_date):
                 raise ValueError("preceding final NAV is required before cash-flow application")
 
@@ -2125,7 +2268,7 @@ class CashFlowEffectService:
             confirmation["futu_posting"] = recomputed["futu_posting"]
         if recomputed["mode"] == "record_only":
             if effect["effect_kind"] == "cash_holding_external_change":
-                source = effect["source"]
+                source = verified_source
                 current = self._fresh_holding(source)
                 identity = source["holding_identity"]
                 self.store.confirm_fingerprint(
@@ -2291,6 +2434,7 @@ class CashFlowEffectService:
                     "target_count": len(compensation_targets),
                 },
                 expected_states={"applying"},
+                allow_applying_transition=True,
             )
             receipt_targets = [
                 {
@@ -2347,6 +2491,7 @@ class CashFlowEffectService:
                 "target_count": len(targets),
             },
             expected_states={"applying"},
+            allow_applying_transition=True,
         )
         _, _, _, correction_id = self._current_cash_flow_source(applied)
         readback_payloads = [
@@ -2373,7 +2518,7 @@ class CashFlowEffectService:
                 "readback": readback_payloads[0],
                 "readbacks": readback_payloads,
             }
-        source = effect["source"]
+        source = verified_source
         self.store.enqueue_receipt(
             receipt_key=f"effect:{effect_id}:applied:{preview_hash}",
             receipt_type="applied",

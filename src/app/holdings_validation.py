@@ -324,15 +324,15 @@ class RecordValidation:
             if outcome_by_field["industry"].status == "valid"
             else None
         )
-        return Holding(
+        holding = Holding(
             record_id=self.raw.record_id,
             asset_id=str(_text(fields.get("asset_id")) or ""),
             asset_name=str(_text(fields.get("asset_name")) or ""),
             asset_type=AssetType(str(_text(fields.get("asset_type"))).lower()),
             account=str(_text(fields.get("account")) or ""),
             broker=str(_text(fields.get("broker")) or ""),
-            quantity=float(quantity) if quantity is not None else 0.0,
-            avg_cost=float(avg_cost) if avg_cost is not None else None,
+            quantity=quantity if quantity is not None else Decimal("0"),
+            avg_cost=avg_cost,
             contract_multiplier=fields.get("contract_multiplier") or None,
             currency=str(_text(fields.get("currency")) or "").upper(),
             asset_class=(
@@ -365,6 +365,15 @@ class RecordValidation:
                 else None
             ),
         )
+        holding._quantity_from_float = False
+        holding._avg_cost_from_float = False
+        if self.raw.row_version is not None:
+            holding._exact_decimal_state = {
+                "quantity": _canonical_number(quantity if quantity is not None else Decimal("0")),
+                "avg_cost": _canonical_number(avg_cost) if avg_cost is not None else None,
+                "row_version": int(self.raw.row_version),
+            }
+        return holding
 
     @property
     def record_digest(self) -> str:

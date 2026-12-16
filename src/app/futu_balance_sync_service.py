@@ -28,7 +28,11 @@ from src.process_lock import account_lock_key, process_lock
 from src.pricing.payload import positive_finite_decimal
 
 from .cash_service import CashService
-from .futu_sync_evidence import FutuSyncEvidenceStore, futu_holdings_digest
+from .futu_sync_evidence import (
+    FUTU_HOLDINGS_DIGEST_VERSION,
+    FutuSyncEvidenceStore,
+    futu_holdings_digest,
+)
 from .futu_sync_reconciler import FutuSyncReconciler
 
 
@@ -1180,6 +1184,11 @@ class FutuBalanceSyncService:
             "reconciliation": result.get("reconciliation"),
             "cash_write": self.evidence_store.cash_write(result["account"]),
             "holdings_digest": result.get("holdings_digest"),
+            **(
+                {"holdings_digest_version": FUTU_HOLDINGS_DIGEST_VERSION}
+                if result.get("holdings_digest")
+                else {}
+            ),
         }
         try:
             refs = self.evidence_store.save(result["account"], result["sync_run_id"], receipt)

@@ -1,21 +1,45 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from src import config
-from src.domain.snapshot_contracts import digest_payload
+from src.domain.holding_values import canonical_holding_number
+from src.domain.snapshot_contracts import digest_payload, exact_holding_quantity, finite_decimal
+from src.process_lock import host_quiesce_shared, resolve_quiesce_data_dir
 from src.time_utils import TZ_SHANGHAI, bj_today
 
 
 FUTU_ASSET_DATASETS = ("pm.pending_asset", "pm.total_assets")
+FUTU_HOLDINGS_DIGEST_VERSION = "pm.futu_holdings_digest.v2"
 
 
 def futu_holdings_digest(holdings) -> str:
-    """Bind the priced facts in one account to its verified Futu readback."""
+    """Bind the priced facts in one account to its verified Futu readback (exact Decimal v2)."""
+    rows = []
+    for holding in holdings:
+        if holding.broker != "富途":
+            continue
+        qty_dec = finite_decimal(exact_holding_quantity(holding), field="quantity")
+        if qty_dec == 0:
+            continue
+        rows.append([
+            holding.asset_id,
+            holding.asset_type.value,
+            canonical_holding_number(qty_dec),
+            holding.currency,
+            holding.contract_multiplier,
+            holding.asset_class.value if holding.asset_class else None,
+        ])
+    return digest_payload(sorted(rows, key=lambda row: row[0]))
+
+
+def futu_holdings_digest_legacy_v1(holdings) -> str:
+    """Legacy float-based Futu holdings digest for backward-compatible verification of float-exact rows."""
     rows = [
         [holding.asset_id, holding.asset_type.value, holding.quantity, holding.currency,
          holding.contract_multiplier, holding.asset_class.value if holding.asset_class else None]
@@ -23,6 +47,44 @@ def futu_holdings_digest(holdings) -> str:
         if holding.broker == "富途" and holding.quantity != 0
     ]
     return digest_payload(sorted(rows, key=lambda row: row[0]))
+
+
+def _has_float_lossy_futu_quantity(holdings) -> bool:
+    for holding in holdings:
+        if holding.broker != "富途":
+            continue
+        qty_dec = finite_decimal(exact_holding_quantity(holding), field="quantity")
+        if qty_dec == 0:
+            continue
+        try:
+            projected = Decimal(str(float(qty_dec)))
+        except (OverflowError, ValueError):
+            return True
+        if projected != qty_dec:
+            return True
+    return False
+
+
+def futu_holdings_digest_matches(receipt: Mapping[str, Any], holdings) -> bool:
+    """Verify receipt holdings_digest against holdings using exact v2, with safe legacy v1 compatibility."""
+    expected = receipt.get("holdings_digest")
+    if not isinstance(expected, str) or len(expected) != 64:
+        return False
+    if not all(ch in "0123456789abcdef" for ch in expected.lower()):
+        return False
+    version = receipt.get("holdings_digest_version")
+    exact_digest = futu_holdings_digest(holdings)
+    if version == FUTU_HOLDINGS_DIGEST_VERSION:
+        return expected == exact_digest
+    if version is not None:
+        return False
+    if expected == exact_digest:
+        return True
+    # Legacy unversioned v1 receipt: only accept when every Futu quantity is float-exact,
+    # so high-precision trailing-digit drift can never hide behind float rounding.
+    if _has_float_lossy_futu_quantity(holdings):
+        return False
+    return expected == futu_holdings_digest_legacy_v1(holdings)
 
 
 class FutuSyncEvidenceStore:
@@ -33,8 +95,9 @@ class FutuSyncEvidenceStore:
         account_dir = self.root / account
         history_path = account_dir / "history" / f"{sync_run_id}.json"
         latest_path = account_dir / "latest.json"
-        self._atomic_write(history_path, receipt)
-        self._atomic_write(latest_path, receipt)
+        with host_quiesce_shared(data_dir=resolve_quiesce_data_dir(self.root.parent)):
+            self._atomic_write(history_path, receipt)
+            self._atomic_write(latest_path, receipt)
         return {
             "history_ref": f"futu-sync-receipt:{account}:{sync_run_id}",
             "latest_ref": f"futu-sync-receipt:{account}:latest",
@@ -51,7 +114,8 @@ class FutuSyncEvidenceStore:
         return account in (profiles or {}) or self.cash_write(account) is not None
 
     def save_cash_write(self, account: str, payload: dict[str, Any]) -> None:
-        self._atomic_write(self.root / account / "cash_write.json", payload)
+        with host_quiesce_shared(data_dir=resolve_quiesce_data_dir(self.root.parent)):
+            self._atomic_write(self.root / account / "cash_write.json", payload)
 
     def cash_write(self, account: str) -> dict[str, Any] | None:
         path = self.root / account / "cash_write.json"
@@ -89,7 +153,7 @@ class FutuSyncEvidenceStore:
         if (
             cash_write.get("status") != "verified"
             or cash_write.get("snapshot_id") != latest.get("source_snapshot_id")
-            or latest.get("holdings_digest") != futu_holdings_digest(holdings)
+            or not futu_holdings_digest_matches(latest, holdings)
         ):
             raise ValueError("current Futu holdings do not match verified NAV capture")
         return cash_write

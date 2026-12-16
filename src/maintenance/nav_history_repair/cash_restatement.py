@@ -21,7 +21,7 @@ from src.maintenance.nav_history_repair.common import (
 )
 from src.maintenance.nav_history_repair.context import create_nav_repair_context
 from src.maintenance.nav_history_repair.patch import _append_journal
-from src.process_lock import account_lock_key, process_lock
+from src.process_lock import account_lock_key, nav_history_lock_key, process_lock
 
 FIELDS = (*BASE_FIELDS, *MAINTENANCE_FIELDS)
 
@@ -100,7 +100,7 @@ def prepare(context, source, fx):
         if len(mmf) != 1 or mmf[0]["currency"] != "CNY" or any(
             Decimal(str(mmf[0][k])) != Decimal(str(mmf[0]["quantity"]))
             for k in ("market_value_cny",)
-        ) or mmf[0]["price"] != 1 or mmf[0]["cny_price"] != 1:
+        ) or Decimal(str(mmf[0]["price"])) != Decimal("1") or Decimal(str(mmf[0]["cny_price"])) != Decimal("1"):
             raise ValueError(f"unexpected MMF shape: {day}")
         rate = fx["rates"][day]
         adjusted, delta = cash_target(row, mmf[0]["quantity"], rate)
@@ -224,7 +224,8 @@ def main():
         accounts = [p["account"] for p in plan]
     contexts = [create_nav_repair_context(account=a) for a in accounts]
     with ExitStack() as stack:
-        for c in contexts:
+        stack.enter_context(process_lock(nav_history_lock_key()))
+        for c in sorted(contexts, key=lambda item: item.account):
             stack.enter_context(process_lock(account_lock_key(c.account)))
         if args.mode == "prepare":
             plan = [prepare(c, source, fx) for c in contexts]
