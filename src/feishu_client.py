@@ -14,7 +14,7 @@ import requests.adapters
 import threading
 from email.utils import parsedate_to_datetime
 from contextlib import contextmanager
-from typing import Dict, List, Optional, Any
+from typing import Any, Callable, Dict, List, Optional
 from urllib3.exceptions import ReadTimeoutError
 from urllib3.util import Timeout
 
@@ -300,7 +300,8 @@ class FeishuClient:
         return max(2 ** attempt, hint or 0), hint
 
     def _request(self, method: str, endpoint: str, _retry_count: int = 0,
-                 *, deadline: float | None = None, _stage: str = 'request', **kwargs) -> Dict:
+                 *, deadline: float | None = None, _stage: str = 'request',
+                 parse_float: Optional[Callable[[str], Any]] = None, **kwargs) -> Dict:
         """Send bounded attempts; only GET retries transient business errors."""
         url = f"{self.BASE_URL}{endpoint}"
         is_message_send = method == 'POST' and endpoint == '/im/v1/messages'
@@ -337,7 +338,17 @@ class FeishuClient:
                     raise
                 event['http_status'] = response.status_code
                 try:
-                    data = response.json()
+                    if parse_float is not None:
+                        try:
+                            data = response.json(parse_float=parse_float)
+                        except TypeError:
+                            raw_text = getattr(response, 'text', None)
+                            if isinstance(raw_text, str):
+                                data = json.loads(raw_text, parse_float=parse_float)
+                            else:
+                                raise
+                    else:
+                        data = response.json()
                 except (TypeError, ValueError) as exc:
                     if response.status_code != 429:
                         response.raise_for_status()
@@ -542,7 +553,8 @@ class FeishuClient:
     def list_records(self, table_name: str, filter_str: str = None,
                      field_names: List[str] = None, page_size: int = 500,
                      *, deadline: float | None = None,
-                     require_complete: bool = False) -> List[Dict]:
+                     require_complete: bool = False,
+                     parse_float: Optional[Callable[[str], Any]] = None) -> List[Dict]:
         """
         查询记录列表
 
@@ -570,9 +582,13 @@ class FeishuClient:
                 # 飞书API使用field_names参数指定返回字段
                 params['field_names'] = json.dumps(field_names)
 
-            data = self._request('GET', endpoint, params=params, **(
-                {'deadline': deadline, '_stage': f'{table_name}_read'} if deadline is not None else {}
-            ))
+            req_kwargs: Dict[str, Any] = {}
+            if deadline is not None:
+                req_kwargs['deadline'] = deadline
+                req_kwargs['_stage'] = f'{table_name}_read'
+            if parse_float is not None:
+                req_kwargs['parse_float'] = parse_float
+            data = self._request('GET', endpoint, params=params, **req_kwargs)
             if require_complete and (
                 not isinstance(data, dict) or 'items' not in data
                 or not isinstance(data.get('has_more'), bool)

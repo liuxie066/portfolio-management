@@ -2093,6 +2093,145 @@ def cmd_storage_restore(args):
     return res
 
 
+def _storage_error_payload(exc: Exception) -> dict:
+    payload = {
+        "success": False,
+        "code": getattr(exc, "code", None) or type(exc).__name__,
+        "error": str(exc),
+    }
+    details = getattr(exc, "details", None)
+    if isinstance(details, dict) and details:
+        payload["details"] = details
+    return payload
+
+
+def cmd_storage_audit_feishu(args):
+    from src.maintenance.sqlite_migration import audit_feishu_for_migration
+
+    try:
+        res = audit_feishu_for_migration(
+            from_export_dir=getattr(args, "from_export_dir", None),
+            export_dir=getattr(args, "export_dir", None),
+            include_transactions=not bool(getattr(args, "no_transactions", False)),
+            data_dir=getattr(args, "data_dir", None),
+            effects_db_path=getattr(args, "effects_db", None),
+            check_local_workflow=not bool(getattr(args, "skip_workflow_audit", False)),
+        )
+    except Exception as exc:
+        res = _storage_error_payload(exc)
+    _dump(res, bool(args.json))
+    return res
+
+
+def cmd_storage_import_feishu(args):
+    from src.maintenance.sqlite_migration import import_feishu_to_sqlite
+
+    dry_run = not bool(getattr(args, "apply", False))
+    try:
+        res = import_feishu_to_sqlite(
+            target_path=args.target,
+            from_export_dir=getattr(args, "from_export_dir", None),
+            include_transactions=not bool(getattr(args, "no_transactions", False)),
+            dry_run=dry_run,
+            confirm=bool(getattr(args, "confirm", False)),
+            data_dir=getattr(args, "data_dir", None),
+            effects_db_path=getattr(args, "effects_db", None),
+            check_local_workflow=not bool(getattr(args, "skip_workflow_audit", False)),
+        )
+    except Exception as exc:
+        res = _storage_error_payload(exc)
+    _dump(res, bool(args.json))
+    return res
+
+
+def cmd_storage_parity_check(args):
+    from src.maintenance.sqlite_migration import run_parity_check
+
+    raw_accounts = getattr(args, "accounts", None)
+    parsed_accounts = (
+        [item.strip().lower() for item in str(raw_accounts).split(",") if item.strip()]
+        if raw_accounts
+        else None
+    )
+    try:
+        res = run_parity_check(
+            sqlite_path=args.sqlite,
+            from_export_dir=getattr(args, "from_export_dir", None),
+            accounts=parsed_accounts,
+            as_of_month=getattr(args, "as_of_month", None),
+            data_dir=getattr(args, "data_dir", None),
+            effects_db_path=getattr(args, "effects_db", None),
+            operation_db_path=getattr(args, "operation_db", None),
+            existing_nav_date=getattr(args, "existing_nav_date", None),
+            calculable_nav_date=getattr(args, "nav_date", None),
+            include_l2=not bool(getattr(args, "skip_l2", False)),
+            include_shadow=not bool(getattr(args, "skip_shadow", False)),
+            out_sqlite_shadow_effects_path=getattr(args, "shadow_effects_out", None),
+        )
+    except Exception as exc:
+        res = _storage_error_payload(exc)
+    _dump(res, bool(args.json))
+    return res
+
+
+def cmd_storage_cutover_baseline(args):
+    from src.maintenance.sqlite_migration import prepare_cutover_baseline
+
+    raw_accounts = getattr(args, "rehearsal_accounts", None)
+    parsed_accounts = (
+        [item.strip().lower() for item in str(raw_accounts).split(",") if item.strip()]
+        if raw_accounts
+        else None
+    )
+    try:
+        timeout = float(args.timeout)
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError(f"timeout must be a finite non-negative number, got {args.timeout!r}")
+        res = prepare_cutover_baseline(
+            recovery_dir=args.recovery_dir,
+            baseline_out=args.out,
+            data_dir=getattr(args, "data_dir", None),
+            quiesce_mode=args.quiesce_mode,
+            timeout=timeout,
+            shadow_effects_db_path=getattr(args, "shadow_effects_db", None),
+            rehearsal_accounts=parsed_accounts,
+            rehearsal_nav_date=getattr(args, "rehearsal_nav_date", None),
+        )
+    except Exception as exc:
+        res = _storage_error_payload(exc)
+    _dump(res, bool(args.json))
+    return res
+
+
+def cmd_storage_verify_t0(args):
+    from src.maintenance.sqlite_migration import verify_cutover_t0_baseline
+
+    try:
+        res = verify_cutover_t0_baseline(args.baseline)
+    except Exception as exc:
+        res = _storage_error_payload(exc)
+    _dump(res, bool(args.json))
+    return res
+
+
+def cmd_storage_diff_baseline(args):
+    from src.maintenance.sqlite_migration import diff_baseline
+
+    try:
+        timeout = float(getattr(args, "timeout", 30.0))
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError(f"timeout must be a finite non-negative number, got {args.timeout!r}")
+        res = diff_baseline(
+            baseline_path=args.baseline,
+            data_dir=getattr(args, "data_dir", None),
+            timeout=timeout,
+        )
+    except Exception as exc:
+        res = _storage_error_payload(exc)
+    _dump(res, bool(args.json))
+    return res
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="pm", description="portfolio-management CLI")
     p.set_defaults(func=cmd_ls)
@@ -2791,6 +2930,84 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_storage_restore.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
     p_storage_restore.set_defaults(func=cmd_storage_restore)
+
+    p_storage_audit = storage_sub.add_parser("audit-feishu", help="Phase 0: audit Feishu tables & local workflow state before SQLite migration")
+    p_storage_audit.add_argument("--export-dir", default=None, help="optional empty/new directory to write static raw Feishu export")
+    p_storage_audit.add_argument("--from-export-dir", default=None, help="audit an existing static export directory instead of live Feishu")
+    p_storage_audit.add_argument("--data-dir", default=None, help="local PM data directory for workflow state audit")
+    p_storage_audit.add_argument("--effects-db", default=None, help="explicit path to cash_flow_effects.sqlite3")
+    p_storage_audit.add_argument("--no-transactions", action="store_true", help="skip optional transactions archive table")
+    p_storage_audit.add_argument("--skip-workflow-audit", action="store_true", help="skip local workflow/compensation audit")
+    p_storage_audit.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
+    p_storage_audit.set_defaults(func=cmd_storage_audit_feishu)
+
+    p_storage_import = storage_sub.add_parser("import-feishu", help="Phase 1: lossless single-transaction import from Feishu to fresh SQLite")
+    p_storage_import.add_argument("--target", required=True, help="destination staging .sqlite3 path (must not exist)")
+    p_storage_import.add_argument("--from-export-dir", default=None, help="import from static export directory instead of live Feishu")
+    p_storage_import.add_argument("--data-dir", default=None, help="local PM data directory")
+    p_storage_import.add_argument("--effects-db", default=None, help="explicit path to cash_flow_effects.sqlite3")
+    p_storage_import.add_argument("--no-transactions", action="store_true", help="skip optional transactions archive table")
+    p_storage_import.add_argument(
+        "--skip-workflow-audit",
+        action="store_true",
+        help="skip local workflow/compensation audit (diagnostic --dry-run preview only; rejected with --apply)",
+    )
+    import_mode = p_storage_import.add_mutually_exclusive_group()
+    import_mode.add_argument("--dry-run", action="store_true", default=True, help="preview only (default)")
+    import_mode.add_argument("--apply", action="store_true", help="write SQLite staging database (requires --confirm)")
+    p_storage_import.add_argument("--confirm", action="store_true", help="required with --apply")
+    p_storage_import.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
+    p_storage_import.set_defaults(func=cmd_storage_import_feishu)
+
+    p_storage_parity = storage_sub.add_parser("parity-check", help="Phase 2: L1 static data + shadow scan + L2 13-route OM HTTP parity")
+    p_storage_parity.add_argument("--sqlite", required=True, help="path to staged SQLite database")
+    p_storage_parity.add_argument("--accounts", default=None, help="comma-separated account slugs (e.g. lx,hb,sy)")
+    p_storage_parity.add_argument("--as-of-month", default=None, help="YYYY-MM month for capital-facts parity")
+    p_storage_parity.add_argument("--from-export-dir", default=None, help="static export directory (L1-only comparison)")
+    p_storage_parity.add_argument("--data-dir", default=None, help="local PM data directory")
+    p_storage_parity.add_argument("--effects-db", default=None, help="explicit path to cash_flow_effects.sqlite3")
+    p_storage_parity.add_argument("--operation-db", default=None, help="explicit path to pm_operation_state.sqlite3")
+    p_storage_parity.add_argument("--existing-nav-date", default=None, help="existing final NAV date (YYYY-MM-DD) for Scenario A")
+    p_storage_parity.add_argument("--nav-date", default=None, help="calculable trading date (YYYY-MM-DD) for Scenario B")
+    p_storage_parity.add_argument("--shadow-effects-out", default=None, help="new isolated output path to publish verified shadow cash_flow_effects.sqlite3")
+    p_storage_parity.add_argument("--skip-l2", action="store_true", help="skip L2 HTTP & daily-job parity")
+    p_storage_parity.add_argument("--skip-shadow", action="store_true", help="skip Phase 1 shadow scan parity")
+    p_storage_parity.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
+    p_storage_parity.set_defaults(func=cmd_storage_parity_check)
+
+    p_storage_cutover = storage_sub.add_parser("cutover-baseline", help="Phase 3: capture dual-baseline under LOCK_EX & run isolated T0 rehearsal")
+    p_storage_cutover.add_argument("--recovery-dir", required=True, help="empty/new output directory for immutable pre-cutover recovery set")
+    p_storage_cutover.add_argument("--out", required=True, help="output path for cutover_baseline.json (must not exist)")
+    p_storage_cutover.add_argument("--data-dir", default=None, help="live PM data directory")
+    p_storage_cutover.add_argument("--quiesce-mode", default="maintenance", choices=["maintenance", "online"])
+    p_storage_cutover.add_argument(
+        "--timeout",
+        type=_parse_finite_non_negative_float,
+        default=30.0,
+        help="finite non-negative seconds to wait for host-quiesce.lock LOCK_EX",
+    )
+    p_storage_cutover.add_argument("--shadow-effects-db", default=None, help="required independent Phase 1/2 shadow cash_flow_effects.sqlite3 for lag check")
+    p_storage_cutover.add_argument("--rehearsal-accounts", default=None, help="required comma-separated accounts for mandatory isolated T0 daily-job dry-run")
+    p_storage_cutover.add_argument("--rehearsal-nav-date", default=None, help="target nav_date (YYYY-MM-DD) for isolated T0 rehearsal")
+    p_storage_cutover.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
+    p_storage_cutover.set_defaults(func=cmd_storage_cutover_baseline)
+
+    p_storage_verify_t0 = storage_sub.add_parser("verify-t0", help="Phase 3: pure-filesystem T0 pre-unfreeze baseline verification")
+    p_storage_verify_t0.add_argument("--baseline", required=True, help="path to cutover_baseline.json")
+    p_storage_verify_t0.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
+    p_storage_verify_t0.set_defaults(func=cmd_storage_verify_t0)
+
+    p_storage_diff = storage_sub.add_parser("diff-baseline", help="Phase 4: three-DB row-level diff against immutable cutover recovery set (T1 only)")
+    p_storage_diff.add_argument("--baseline", required=True, help="path to cutover_baseline.json")
+    p_storage_diff.add_argument("--data-dir", default=None, help="override live data directory (defaults to baseline live_target_snapshot.data_dir)")
+    p_storage_diff.add_argument(
+        "--timeout",
+        type=_parse_finite_non_negative_float,
+        default=30.0,
+        help="finite non-negative seconds to wait for host-quiesce.lock LOCK_EX when snapshotting live DBs",
+    )
+    p_storage_diff.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
+    p_storage_diff.set_defaults(func=cmd_storage_diff_baseline)
 
     service = sp.add_parser("service", help="controlled deployment operations")
     service_commands = service.add_subparsers(dest="service_operation", required=True)
