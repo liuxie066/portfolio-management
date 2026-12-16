@@ -12,14 +12,28 @@ from typing import Any, Literal, Optional
 from uuid import uuid4
 
 import anyio
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
-from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, Query, Request
+from fastapi.exception_handlers import (
+    http_exception_handler,
+    request_validation_exception_handler,
+)
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .application import PortfolioService
-from .bind import allow_remote_from_env, is_loopback_client
+from .auth import (
+    BackupQuiesceCoordinator,
+    LynxAuthConfig,
+    LynxAuthError,
+    PM_LYNX_API_VERSION,
+    build_lynx_error_response,
+    enforce_origin_and_cidr,
+    is_lynx_api_path,
+    is_quiesce_blocked_request,
+)
+from .bind import allow_remote_from_env
 from src import config
 
 
@@ -417,14 +431,35 @@ def _unavailable_freshness(dataset_ids: tuple[str, ...], reason_code: str) -> di
     }
 
 
-def create_app(service: Optional[PortfolioService] = None, allow_remote: Optional[bool] = None,
-               agent_name_service=None) -> FastAPI:
+class BackupQuiesceAcquireRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ttl_seconds: float = Field(default=60.0, gt=0.0, le=300.0)
+    reason: str = Field(default="consistent-recovery-backup", max_length=256)
+
+
+class BackupQuiesceReleaseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    lease_id: Optional[str] = Field(default=None, max_length=128)
+
+
+def create_app(
+    service: Optional[PortfolioService] = None,
+    allow_remote: Optional[bool] = None,
+    agent_name_service=None,
+    *,
+    lynx_auth_config: Optional[LynxAuthConfig] = None,
+    lynx_allowed_cidrs: Optional[list[str] | tuple[str, ...]] = None,
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app):
         from src.app.futu_refresh_worker import FutuRefreshWorker
 
         service = app.state.portfolio_service
-        worker = FutuRefreshWorker(service.operation_state_store, service.refresh_futu_holdings)
+        worker = FutuRefreshWorker(
+            service.operation_state_store,
+            service.refresh_futu_holdings,
+            is_paused=app.state.backup_quiesce.is_quiescing,
+        )
         thread = Thread(target=worker.run, name="pm-futu-refresh")
         thread.start()
         try:
@@ -443,24 +478,59 @@ def create_app(service: Optional[PortfolioService] = None, allow_remote: Optiona
     )
     app.state.portfolio_service = service or PortfolioService()
     app.state.allow_remote = allow_remote_from_env() if allow_remote is None else bool(allow_remote)
+    app.state.backup_quiesce = BackupQuiesceCoordinator()
+    app.state.lynx_auth_config = lynx_auth_config
+    app.state.lynx_allowed_cidrs = tuple(lynx_allowed_cidrs) if lynx_allowed_cidrs is not None else None
     from .agent_holdings import router, error_response
+    from .lynx_http import router as lynx_router
     from src.app.agent_holding_name_service import AgentNameError
     app.state.agent_name_service = agent_name_service
     app.include_router(router)
+    app.include_router(lynx_router)
     app.add_exception_handler(AgentNameError, error_response)
 
+    @app.exception_handler(LynxAuthError)
+    async def lynx_auth_error_handler(request: Request, exc: LynxAuthError):
+        return exc.to_response()
 
     @app.middleware("http")
     async def enforce_loopback_client(request: Request, call_next):
-        client_host = request.client.host if request.client is not None else ""
-        if not app.state.allow_remote and not is_loopback_client(client_host):
-            return JSONResponse(
-                status_code=403,
-                content={"detail": "portfolio service accepts loopback clients only"},
-            )
-        response = await call_next(request)
+        origin_rejection = enforce_origin_and_cidr(
+            request,
+            auth_config=app.state.lynx_auth_config,
+            explicit_cidrs=app.state.lynx_allowed_cidrs,
+        )
+        if origin_rejection is not None:
+            return origin_rejection
+
         path = request.url.path
-        if path.startswith("/api/v1/agent/"):
+        if app.state.backup_quiesce.is_quiescing() and is_quiesce_blocked_request(request.method, path):
+            if is_lynx_api_path(path):
+                return build_lynx_error_response(
+                    status_code=503,
+                    error_code="SERVICE_BACKUP_QUIESCING",
+                    message="service is temporarily quiesced for consistent recovery backup",
+                )
+            headers = {"Cache-Control": "no-store"}
+            if path.startswith("/api/v1/"):
+                headers["X-PM-API-Version"] = PM_API_VERSION
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "success": False,
+                    "error_code": "SERVICE_BACKUP_QUIESCING",
+                    "message": "service is temporarily quiesced for consistent recovery backup",
+                    "request_id": f"req-{uuid4().hex}",
+                    "details": {},
+                },
+                headers=headers,
+            )
+
+        response = await call_next(request)
+        if is_lynx_api_path(path):
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["X-PM-Lynx-API-Version"] = PM_LYNX_API_VERSION
+        elif path.startswith("/api/v1/agent/"):
             response.headers["Cache-Control"] = "no-store"
         if path.startswith("/api/v1/"):
             response.headers["X-PM-API-Version"] = PM_API_VERSION
@@ -478,6 +548,21 @@ def create_app(service: Optional[PortfolioService] = None, allow_remote: Optiona
 
     @app.exception_handler(RequestValidationError)
     async def versioned_validation_error(request: Request, exc: RequestValidationError):
+        if is_lynx_api_path(request.url.path):
+            sanitized = [
+                {
+                    "loc": [str(part) for part in (err.get("loc") or ())],
+                    "msg": str(err.get("msg") or "invalid value"),
+                    "type": str(err.get("type") or "value_error"),
+                }
+                for err in exc.errors()
+            ]
+            return build_lynx_error_response(
+                status_code=422,
+                error_code="INPUT_VALIDATION_ERROR",
+                message="request validation failed",
+                details={"errors": sanitized},
+            )
         if not _is_v1(request):
             return await request_validation_exception_handler(request, exc)
         return JSONResponse(
@@ -490,6 +575,90 @@ def create_app(service: Optional[PortfolioService] = None, allow_remote: Optiona
                 "details": {},
             },
         )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def lynx_http_exception_handler(request: Request, exc: StarletteHTTPException):
+        if is_lynx_api_path(request.url.path):
+            code_map = {
+                400: "BAD_REQUEST",
+                401: "LYNX_AUTH_REQUIRED",
+                403: "FORBIDDEN",
+                404: "NOT_FOUND",
+                405: "METHOD_NOT_ALLOWED",
+                409: "CONFLICT",
+                422: "INPUT_VALIDATION_ERROR",
+                503: "LYNX_SERVICE_UNAVAILABLE",
+            }
+            return build_lynx_error_response(
+                status_code=exc.status_code,
+                error_code=code_map.get(exc.status_code, "HTTP_ERROR"),
+                message=str(exc.detail or "HTTP error"),
+            )
+        return await http_exception_handler(request, exc)
+
+    @app.get("/internal/backup-quiesce/status", include_in_schema=False)
+    def internal_backup_quiesce_status(request: Request):
+        return JSONResponse(
+            content=request.app.state.backup_quiesce.status(),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/internal/backup-quiesce/acquire", include_in_schema=False)
+    def internal_backup_quiesce_acquire(
+        request: Request,
+        payload: BackupQuiesceAcquireRequest = Body(default_factory=BackupQuiesceAcquireRequest),
+    ):
+        try:
+            result = request.app.state.backup_quiesce.acquire(
+                ttl_seconds=payload.ttl_seconds,
+                reason=payload.reason,
+            )
+        except RuntimeError:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "success": False,
+                    "error_code": "BACKUP_QUIESCE_ALREADY_ACTIVE",
+                    "message": "backup quiesce barrier is already active",
+                    "request_id": f"req-{uuid4().hex}",
+                    "details": request.app.state.backup_quiesce.status(),
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "success": False,
+                    "error_code": "INVALID_QUIESCE_TTL",
+                    "message": str(exc),
+                    "request_id": f"req-{uuid4().hex}",
+                    "details": {},
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+        return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
+    @app.post("/internal/backup-quiesce/release", include_in_schema=False)
+    def internal_backup_quiesce_release(
+        request: Request,
+        payload: BackupQuiesceReleaseRequest = Body(default_factory=BackupQuiesceReleaseRequest),
+    ):
+        try:
+            result = request.app.state.backup_quiesce.release(lease_id=payload.lease_id)
+        except KeyError:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "success": False,
+                    "error_code": "BACKUP_QUIESCE_LEASE_MISMATCH",
+                    "message": "provided lease_id does not match active quiesce lease",
+                    "request_id": f"req-{uuid4().hex}",
+                    "details": {},
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+        return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
     @app.get("/health", tags=["system"])
     def health(request: Request):

@@ -216,6 +216,16 @@ class CashFlowApiService:
             )
         return self._effect_service
 
+    def _get_readonly_effect_service(self) -> CashFlowEffectService:
+        if self._effect_service is not None:
+            return self._effect_service
+        store = (
+            self._effect_store
+            if self._effect_store is not None
+            else CashFlowEffectStore(read_only=True)
+        )
+        return CashFlowEffectService(storage=self.storage, store=store)
+
     def _account_brokers_in_conn(self, conn: sqlite3.Connection, account_id: str) -> list[str]:
         h_rows = conn.execute(
             "SELECT DISTINCT broker FROM holdings WHERE account = ?",
@@ -238,7 +248,7 @@ class CashFlowApiService:
         if store is None:
             db_path = CashFlowEffectStore.resolve_db_path()
             if db_path.exists():
-                store = CashFlowEffectStore(db_path=db_path)
+                store = CashFlowEffectStore(db_path=db_path, read_only=True)
         if store is not None:
             from src.app.manual_holding_service import _extract_effect_brokers_for_account
 
@@ -988,12 +998,7 @@ class CashFlowApiService:
             if completed is None:
                 # Preflight existing FX confirmation before mutating primary storage.
                 proposed_completed = CompletedCashFlowFacts(
-                    record_id=cleaned_rid,
-                    flow_date=manual.flow_date,
-                    account=manual.account,
-                    broker=manual.broker,
-                    amount=manual.amount,
-                    currency=manual.currency,
+                    manual=manual,
                     flow_type=manual.expected_flow_type,
                     exchange_rate=resolved_rate,
                     cny_amount=expected_cny,
@@ -1158,7 +1163,7 @@ class CashFlowApiService:
             if store is None:
                 db_path = CashFlowEffectStore.resolve_db_path()
                 if db_path.exists():
-                    store = CashFlowEffectStore(db_path=db_path)
+                    store = CashFlowEffectStore(db_path=db_path, read_only=True)
             if store is not None:
                 for eff in store.list_effects(account=account, latest_only=True):
                     if eff.get("effect_kind") == "cash_flow":
@@ -1200,7 +1205,7 @@ class CashFlowApiService:
         latest_only: bool = True,
         states: Optional[set[str]] = None,
     ) -> Dict[str, Any]:
-        effect_svc = self._get_effect_service()
+        effect_svc = self._get_readonly_effect_service()
         effects = effect_svc.list_effects(
             account=account,
             latest_only=latest_only,
@@ -1278,7 +1283,11 @@ class CashFlowApiService:
                 code="CONFIRMATION_REQUIRED",
                 status_code=400,
             )
-        effect_svc = self._get_effect_service()
+        effect_svc = (
+            self._get_readonly_effect_service()
+            if dry_run
+            else self._get_effect_service()
+        )
         return effect_svc.recover(
             effect_id,
             dry_run=dry_run,

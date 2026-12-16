@@ -1316,6 +1316,12 @@ def _supported_currency(
         return None
 
 
+def parse_cash_flow_date(raw: Any) -> Optional[date]:
+    """Parse a raw cash-flow date (ISO date/datetime, epoch-ms, date/datetime) using domain rules."""
+    issues: list[CashFlowValidationIssue] = []
+    return _parse_flow_date(raw, record_id="", issues=issues)
+
+
 def _parse_flow_date(
     raw: Any,
     *,
@@ -1503,4 +1509,5 @@ __all__ = [
     "expected_cash_flow_dedup_key_from_values",
     "expected_cash_flow_type",
     "normalize_cash_flow_rate_source",
+    "parse_cash_flow_date",
 ]

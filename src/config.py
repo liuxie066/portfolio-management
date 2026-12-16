@@ -16,6 +16,10 @@ import yaml
 from src.configuration.feishu_credentials import (
     AGENT_APP_SECRET_CREDENTIAL,
     LISTENER_APP_SECRET_CREDENTIAL,
+    LYNX_API_READ_SECONDARY_TOKEN_CREDENTIAL,
+    LYNX_API_READ_TOKEN_CREDENTIAL,
+    LYNX_API_SECONDARY_TOKEN_CREDENTIAL,
+    LYNX_API_TOKEN_CREDENTIAL,
     QUALITY_READ_TOKEN_CREDENTIAL,
     FeishuCredentialConfigError,
     keychain_backend_enabled,
@@ -50,6 +54,12 @@ ENV_MAP = {
     "service.lynx_api.enabled": "PM_LYNX_API_ENABLED",
     "service.lynx_api.bind_host": "PM_LYNX_API_BIND_HOST",
     "service.lynx_api.bind_port": "PM_LYNX_API_BIND_PORT",
+    "service.lynx_api.allowed_cidrs": "PM_LYNX_API_ALLOWED_CIDRS",
+    "service.lynx_api.token": "PM_LYNX_API_TOKEN",
+    "service.lynx_api.secondary_token": "PM_LYNX_API_SECONDARY_TOKEN",
+    "service.lynx_api.read_token": "PM_LYNX_API_READ_TOKEN",
+    "service.lynx_api.read_secondary_token": "PM_LYNX_API_READ_SECONDARY_TOKEN",
+    "service.backup_quiesce.enabled": "PM_BACKUP_ONLINE_QUIESCE_ENABLED",
     "quality.read_token": "PM_QUALITY_READ_TOKEN",
     "quality.instance_id": "PM_QUALITY_INSTANCE_ID",
     "quality.accounts": "PM_QUALITY_ACCOUNTS",
@@ -114,6 +124,18 @@ FEISHU_SECRET_CREDENTIALS = {
     "feishu.agent.app_secret": AGENT_APP_SECRET_CREDENTIAL,
     "feishu.listener.app_secret": LISTENER_APP_SECRET_CREDENTIAL,
 }
+
+LYNX_TOKEN_CREDENTIALS = {
+    "service.lynx_api.token": LYNX_API_TOKEN_CREDENTIAL,
+    "service.lynx_api.secondary_token": LYNX_API_SECONDARY_TOKEN_CREDENTIAL,
+    "service.lynx_api.read_token": LYNX_API_READ_TOKEN_CREDENTIAL,
+    "service.lynx_api.read_secondary_token": LYNX_API_READ_SECONDARY_TOKEN_CREDENTIAL,
+}
+_OPTIONAL_LYNX_TOKEN_KEYS = frozenset({
+    "service.lynx_api.secondary_token",
+    "service.lynx_api.read_token",
+    "service.lynx_api.read_secondary_token",
+})
 
 AMBIGUOUS_LEGACY_ROLE_KEYS = {
     "feishu.agent.app_id": (
@@ -232,6 +254,10 @@ SECRET_KEYS = {
     "feishu.receipt.open_id",
     "finnhub_api_key",
     "quality.read_token",
+    "service.lynx_api.token",
+    "service.lynx_api.secondary_token",
+    "service.lynx_api.read_token",
+    "service.lynx_api.read_secondary_token",
 }
 
 NON_DISCLOSABLE_KEYS = {
@@ -253,6 +279,10 @@ NON_DISCLOSABLE_KEYS = {
     "feishu.receipt.app_secret",
     "feishu.receipt.open_id",
     "quality.read_token",
+    "service.lynx_api.token",
+    "service.lynx_api.secondary_token",
+    "service.lynx_api.read_token",
+    "service.lynx_api.read_secondary_token",
 }
 
 OPERATOR_DEFAULTS: Dict[str, Any] = {
@@ -525,6 +555,31 @@ def _resolve_with_source(
             credential_name=QUALITY_READ_TOKEN_CREDENTIAL,
         )
         return credential, f"credential:keychain:{QUALITY_READ_TOKEN_CREDENTIAL}"
+    if canonical_key in LYNX_TOKEN_CREDENTIALS:
+        cred_name = LYNX_TOKEN_CREDENTIALS[canonical_key]
+        if keychain_backend_enabled():
+            if _plaintext_shadow_sources(canonical_key):
+                raise FeishuCredentialConfigError("insecure_secret_source", canonical_key)
+            try:
+                credential = read_keychain_credential(
+                    key=canonical_key,
+                    credential_name=cred_name,
+                )
+                return credential, f"credential:keychain:{cred_name}"
+            except FeishuCredentialConfigError as exc:
+                if canonical_key in _OPTIONAL_LYNX_TOKEN_KEYS and exc.code == "keychain_unavailable":
+                    return default, "default"
+                raise
+        credential, found = read_systemd_credential(
+            key=canonical_key,
+            credential_name=cred_name,
+        )
+        if found:
+            return credential, f"credential:{cred_name}"
+        candidates = _direct_candidates(canonical_key, default=default)
+        if candidates:
+            return candidates[0]
+        return default, "default"
     if canonical_key in CANONICAL_CONFIG_ALIASES:
         return _resolve_canonical_non_secret(canonical_key, default)
 
@@ -1081,16 +1136,22 @@ def validate_deploy_config(
 
         allowed_cidrs = get("service.lynx_api.allowed_cidrs")
         if allowed_cidrs is not None:
-            if not isinstance(allowed_cidrs, list) or not allowed_cidrs:
+            if isinstance(allowed_cidrs, str):
+                parsed_cidr_entries = [part.strip() for part in allowed_cidrs.split(",") if part.strip()]
+            elif isinstance(allowed_cidrs, list):
+                parsed_cidr_entries = allowed_cidrs
+            else:
+                parsed_cidr_entries = []
+            if not parsed_cidr_entries:
                 issues.append(
                     {
                         "key": "service.lynx_api.allowed_cidrs",
                         "error": "service.lynx_api.allowed_cidrs must be a non-empty list of CIDR strings",
-                        "env": None,
+                        "env": ENV_MAP.get("service.lynx_api.allowed_cidrs"),
                     }
                 )
             else:
-                for raw_cidr in allowed_cidrs:
+                for raw_cidr in parsed_cidr_entries:
                     try:
                         ipaddress.ip_network(str(raw_cidr).strip(), strict=False)
                     except ValueError:
@@ -1098,7 +1159,7 @@ def validate_deploy_config(
                             {
                                 "key": "service.lynx_api.allowed_cidrs",
                                 "error": f"invalid CIDR entry: {raw_cidr!r}",
-                                "env": None,
+                                "env": ENV_MAP.get("service.lynx_api.allowed_cidrs"),
                             }
                         )
 
@@ -1349,6 +1410,65 @@ def get_service_url() -> str:
     if configured:
         return str(configured).rstrip("/")
     return f"http://{get_service_host()}:{get_service_port()}"
+
+
+DEFAULT_LYNX_ALLOWED_CIDRS: tuple[str, ...] = (
+    "127.0.0.1/32",
+    "::1/128",
+    "100.64.0.0/10",
+)
+
+
+def get_lynx_api_enabled() -> bool:
+    """Return whether the optional private-network Lynx API listener is enabled."""
+    return get_bool("service.lynx_api.enabled", False)
+
+
+def get_lynx_api_bind_host() -> Optional[str]:
+    """Return the configured Lynx API bind host IP, or None if unset."""
+    raw = get("service.lynx_api.bind_host")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    return text or None
+
+
+def get_lynx_api_bind_port() -> int:
+    """Return the configured Lynx API bind port (default 8766)."""
+    raw = get("service.lynx_api.bind_port")
+    if raw in (None, ""):
+        return 8766
+    parsed = _parse_strict_port(raw)
+    if parsed is None:
+        raise ValueError(
+            f"service.lynx_api.bind_port must be an integer between 1 and 65535: {_safe_repr(raw)}"
+        )
+    return parsed
+
+
+def get_lynx_api_allowed_cidrs() -> list[str]:
+    """Return validated CIDR allowlist for /api/lynx/v1/* (defaults to loopback + Tailscale CGNAT)."""
+    raw = get("service.lynx_api.allowed_cidrs")
+    if raw is None:
+        return list(DEFAULT_LYNX_ALLOWED_CIDRS)
+    if isinstance(raw, str):
+        entries = [part.strip() for part in raw.split(",") if part.strip()]
+    elif isinstance(raw, (list, tuple)):
+        entries = [str(item).strip() for item in raw if str(item or "").strip()]
+    else:
+        raise ValueError("service.lynx_api.allowed_cidrs must be a non-empty list of CIDR strings")
+    if not entries:
+        raise ValueError("service.lynx_api.allowed_cidrs must be a non-empty list of CIDR strings")
+    validated: list[str] = []
+    for entry in entries:
+        ipaddress.ip_network(entry, strict=False)
+        validated.append(entry)
+    return validated
+
+
+def get_backup_online_quiesce_enabled() -> bool:
+    """Return whether online backup quiesce via loopback API is enabled."""
+    return get_bool("service.backup_quiesce.enabled", False)
 
 
 def get_feishu_table_ref(table_name: str) -> tuple[str, str]:

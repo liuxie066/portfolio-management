@@ -13,10 +13,11 @@ WORKER_LOCK_KEY = "futu-refresh-worker"
 
 
 class FutuRefreshWorker:
-    def __init__(self, store, refresh):
+    def __init__(self, store, refresh, *, is_paused=None):
         self.store = store
         self.refresh = refresh
         self.stop = Event()
+        self.is_paused = is_paused
 
     def run(self) -> None:
         while not self.stop.is_set():
@@ -35,8 +36,14 @@ class FutuRefreshWorker:
     def _run_owned(self) -> None:
         while not self.stop.is_set():
             try:
+                if callable(self.is_paused) and self.is_paused():
+                    self.stop.wait(0.1)
+                    continue
                 # The prior synchronous call has ended; settlement may have failed.
                 self.store.recover_futu_refreshes()
+                if callable(self.is_paused) and self.is_paused():
+                    self.stop.wait(0.1)
+                    continue
                 item = self.store.claim_futu_refresh()
                 if item is None:
                     self.stop.wait(POLL_SECONDS)
