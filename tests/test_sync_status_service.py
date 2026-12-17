@@ -226,7 +226,7 @@ def test_sync_status_reports_per_account_gaps_freshness_blockers_and_groups(tmp_
     assert status["composite_nav_supported"] is False
     assert FORBIDDEN_COMPOSITE_KEYS.isdisjoint(status.keys())
     assert status["storage_backend"] == "sqlite"
-    assert status["schema_version"] == 1
+    assert status["schema_version"] == 2
     assert status["latest_consistent_recovery"]["status"] == "available"
     assert status["latest_consistent_recovery"]["write_seq"] == 5
     # Strictly read-only

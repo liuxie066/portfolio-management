@@ -32,9 +32,13 @@ class DailyNavJobService:
         account_runner_factory: Optional[Callable[[str], Any]] = None,
         holdings_preflight: Any = None,
         valuation_evidence_store: Any = None,
+        option_close_now_utc: Any = None,
+        option_close_fetcher: Any = None,
     ):
         self.storage = storage
         self.portfolio = portfolio
+        self.option_close_now_utc = option_close_now_utc
+        self.option_close_fetcher = option_close_fetcher
         self.default_account = default_account
         self.read_service_factory = read_service_factory
         self.calendar = calendar or BusinessCalendarService.from_config()
@@ -91,6 +95,9 @@ class DailyNavJobService:
             read_service=self._read_service(account),
             holdings_preflight=self._holdings_preflight(),
             valuation_evidence_store=self._valuation_evidence_store_instance,
+            calendar=self.calendar,
+            option_close_now_utc=self.option_close_now_utc,
+            option_close_fetcher=self.option_close_fetcher,
         )
 
     def _resolve_accounts(

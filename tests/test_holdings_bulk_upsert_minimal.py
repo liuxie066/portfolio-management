@@ -265,7 +265,7 @@ def test_bulk_replace_updates_and_clears_avg_cost_without_touching_manual_metada
     assert cached.quantity == 12.1256
     assert cached.avg_cost == 100.25
     key = storage._get_holding_cache_key('FUTU', 'lx', '富途')
-    assert local_idx.items[key]['avg_cost'] == 100.25
+    assert local_idx.items[key]['avg_cost'] == '100.25'
 
     storage.upsert_holdings_bulk([
         Holding(

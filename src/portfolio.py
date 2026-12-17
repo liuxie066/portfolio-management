@@ -158,7 +158,10 @@ class PortfolioManager:
                             total_shares: Any = None,
                             holdings_provenance: Dict[str, Any] | None = None,
                             option_nav_date: Any = None,
-                            valuation_fx: Dict[str, Any] | None = None) -> PortfolioValuation:
+                            valuation_fx: Dict[str, Any] | None = None,
+                            calendar: Any = None,
+                            option_close_now_utc: Any = None,
+                            option_close_fetcher: Any = None) -> PortfolioValuation:
         """计算账户估值
 
         Args:
@@ -184,6 +187,9 @@ class PortfolioManager:
             holdings_provenance=holdings_provenance,
             option_nav_date=option_nav_date,
             valuation_fx=valuation_fx,
+            calendar=calendar,
+            option_close_now_utc=option_close_now_utc,
+            option_close_fetcher=option_close_fetcher,
         )
 
     def calculate_normalized_valuation(
@@ -201,6 +207,11 @@ class PortfolioManager:
         price_warnings: list[str] | None = None,
         total_shares: Any = None,
         holdings_provenance: Dict[str, Any] | None = None,
+        option_nav_date: Any = None,
+        valuation_fx: Dict[str, Any] | None = None,
+        calendar: Any = None,
+        option_close_now_utc: Any = None,
+        option_close_fetcher: Any = None,
     ) -> Any:
         """Build the immutable source used by NAV and snapshot persistence."""
 
@@ -221,6 +232,11 @@ class PortfolioManager:
             price_warnings=price_warnings,
             total_shares=total_shares,
             holdings_provenance=holdings_provenance,
+            option_nav_date=option_nav_date,
+            valuation_fx=valuation_fx,
+            calendar=calendar,
+            option_close_now_utc=option_close_now_utc,
+            option_close_fetcher=option_close_fetcher,
         )
 
     def fetch_price_snapshot(

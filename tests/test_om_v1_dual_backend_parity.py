@@ -557,6 +557,23 @@ def test_all_13_om_v1_routes_and_dual_scenario_nav_parity(
     op_store = OperationStateStore(db_path=op_path, data_dir=data_dir)
 
     tables = _build_parity_dataset(include_unpriced=False)
+    import copy
+    for rows in tables.values():
+        for row in list(rows):
+            if row['fields'].get('account') != 'hb':
+                continue
+            extra = copy.deepcopy(row)
+            extra['record_id'] = 'sy_' + row['record_id']
+            extra['fields']['account'] = 'sy'
+            if 'flow_date' in extra['fields']:
+                extra['fields']['dedup_key'] = ManualCashFlowFacts.require(
+                    RawCashFlowRecord(record_id=extra['record_id'], raw_fields=extra['fields'], source='feishu')
+                ).expected_dedup_key
+            rows.append(extra)
+    for row in tables['holdings']:
+        if row['fields'].get('asset_type') != 'cash':
+            row['fields']['avg_cost'] = '10.1234'
+        row['fields']['updated_at'] = 1765900000123
     feishu_storage = FeishuStorage(client=_ParityFeishuClient(tables))
 
     # Add valid FX confirmation for USD cash flow cf_lx_02 so Scenario B calculates cleanly!
@@ -641,7 +658,7 @@ def test_all_13_om_v1_routes_and_dual_scenario_nav_parity(
     full_parity = run_parity_check(
         sqlite_path=staging_sqlite,
         feishu_storage=feishu_storage,
-        accounts=["lx", "hb"],
+        accounts=["lx", "hb", "sy"],
         as_of_month="2026-01",
         price_fetcher=frozen_prices,
         calendar=frozen_cal,
@@ -700,7 +717,7 @@ def test_all_13_om_v1_routes_and_dual_scenario_nav_parity(
 
     sc_b_feishu = full_parity["l2"]["nav_scenarios"]["feishu"]["scenario_b_calculable_day"]
     sc_b_sqlite = full_parity["l2"]["nav_scenarios"]["sqlite"]["scenario_b_calculable_day"]
-    assert len(sc_b_sqlite["items"]) == 2
+    assert len(sc_b_sqlite["items"]) == 3
     for item_f, item_s in zip(sc_b_feishu["items"], sc_b_sqlite["items"]):
         assert item_s["success"] is True
         assert item_s["status"] != "skipped_existing_nav"
@@ -708,6 +725,33 @@ def test_all_13_om_v1_routes_and_dual_scenario_nav_parity(
         assert item_s["shares"] is not None
         assert item_s["snapshot_plan_digest"] is not None
         assert item_f == item_s
+
+    # Repeat against unchanged seeds, then restore all three databases to an empty directory.
+    from src.storage.sqlite.backup import backup_consistent_recovery, restore_consistent_recovery
+    for round_number in (2,):
+        repeated = run_parity_check(
+            sqlite_path=staging_sqlite, feishu_storage=feishu_storage, accounts=['lx', 'hb', 'sy'],
+            as_of_month='2026-01', price_fetcher=_FrozenPriceFetcher(), calendar=frozen_cal,
+            data_dir=data_dir, effects_db_path=effects_path, operation_db_path=op_path,
+            existing_nav_date='2026-01-15', calculable_nav_date='2026-01-16',
+            include_l2=True, include_shadow=True,
+            futu_sync_service_factory=lambda _storage, _acc: _StubFutuSyncService())
+        assert repeated['ok'], (round_number, repeated)
+        assert repeated['l2']['verified_case_count'] == 25
+    bundle = tmp_path / 'recovery'
+    backup_consistent_recovery(out_dir=bundle, data_dir=data_dir, db_path=staging_sqlite,
+                               effects_db_path=effects_path, operation_db_path=op_path)
+    restored = tmp_path / 'restored_empty'
+    restore_consistent_recovery(from_dir=bundle, target_data_dir=restored, verify_only=False, confirm=True)
+    replay = run_parity_check(
+        sqlite_path=restored / 'portfolio.sqlite3', feishu_storage=feishu_storage, accounts=['lx', 'hb', 'sy'],
+        as_of_month='2026-01', price_fetcher=_FrozenPriceFetcher(), calendar=frozen_cal,
+        data_dir=restored, effects_db_path=restored / 'cash_flow_effects.sqlite3',
+        operation_db_path=restored / 'pm_operation_state.sqlite3',
+        existing_nav_date='2026-01-15', calculable_nav_date='2026-01-16', include_l2=True, include_shadow=True,
+        futu_sync_service_factory=lambda _storage, _acc: _StubFutuSyncService())
+    assert replay['ok'], replay
+    assert replay['l2']['verified_case_count'] == 25
 
 
 def test_om_v1_non_futu_valuation_evidence_preserves_legacy_alias_and_no_unknown_v1_fields(
@@ -1567,3 +1611,172 @@ def test_full_report_dual_500_is_a_parity_failure(tmp_path, monkeypatch):
     assert result["route_diffs"]
     for backend in ("feishu_status", "sqlite_status"):
         assert result["route_summary"]["08a_report_full_v1"][backend] == 500
+
+@pytest.mark.parametrize('foreign_fx', ['valid_foreign_fx', 'zero_foreign_fx'])
+def test_combined_t6_futu_options_typed_timestamps_fx_and_recovery(tmp_path, monkeypatch, foreign_fx):
+    """One offline chain carries synchronized costs and option plans through recovery."""
+    import copy
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from src.app.futu_balance_sync_service import FutuBalanceSyncService, FutuPortfolioSnapshot, FutuPositionSnapshot
+    from src.app.futu_sync_reconciler import FutuSyncReconciler
+    from src.app.holdings_nav_preflight_service import HoldingsNavPreflightService
+    from src.app.holdings_reconciliation_service import HoldingsReconciliationService
+    from src.app.futu_sync_evidence import FutuSyncEvidenceStore, FUTU_HOLDINGS_DIGEST_VERSION, futu_holdings_digest
+    from src.storage.sqlite.backup import backup_consistent_recovery, restore_consistent_recovery
+    from tests.test_feishu_to_sqlite_migration import _confirm_futu_cash_fingerprint
+
+    monkeypatch.setenv('PM_DATA_DIR', str(tmp_path / 'data'))
+    monkeypatch.setenv('PM_CASH_FLOW_EFFECTS_CUTOVER_DATE', '2026-01-01')
+    original_get = __import__('src.config', fromlist=['get']).get
+    profile = {'acc_id': 12345, 'trd_env': 'REAL', 'trd_market': 'HK', 'host': '127.0.0.1', 'port': 11111}
+    monkeypatch.setattr('src.config.get', lambda key, default=None: {'lx': profile} if key == 'futu.profiles' else original_get(key, default))
+    data = tmp_path / 'data'
+    data.mkdir()
+    effects = data / 'cash_flow_effects.sqlite3'
+    operation = data / 'pm_operation_state.sqlite3'
+    CashFlowEffectStore.initialize(cutover_date='2026-01-01', db_path=effects, data_dir=data)
+    op_store = OperationStateStore(operation, data_dir=data)
+    tables = _build_parity_dataset(include_unpriced=False)
+    for rows in tables.values():
+        for row in list(rows):
+            if row['fields'].get('account') == 'hb':
+                extra = copy.deepcopy(row)
+                extra['record_id'] = 'sy_' + row['record_id']
+                extra['fields']['account'] = 'sy'
+                if 'flow_date' in extra['fields']:
+                    extra['fields']['dedup_key'] = _dedup(extra['fields']['flow_date'], 'sy', extra['fields']['broker'], extra['fields']['amount'], extra['fields']['currency'])
+                rows.append(extra)
+    # The original non-US/HK stock is non-Futu; source positions below own the Futu slice.
+    tables['holdings'][1]['fields']['broker'] = '招行'
+    if foreign_fx == 'zero_foreign_fx':
+        tables['cash_flow'] = [row for row in tables['cash_flow'] if row['fields']['currency'] == 'CNY']
+    else:
+        extra = copy.deepcopy(tables['cash_flow'][1])
+        extra['record_id'] = 'cf_hkd'
+        extra['fields'].update(flow_date='2026-01-13', currency='HKD', amount='500', exchange_rate='.92', cny_amount='460')
+        extra['fields']['dedup_key'] = _dedup(extra['fields']['flow_date'], 'lx', extra['fields']['broker'], '500', 'HKD')
+        tables['cash_flow'].append(extra)
+    for table in ('holdings', 'cash_flow', 'nav_history'):
+        for index, row in enumerate(tables[table]):
+            row['fields']['updated_at'] = 1765900000123 if index % 2 == 0 else 1765900000123.0
+
+    class WireClient(_ParityFeishuClient):
+        def create_record(self, table, fields):
+            row = {'record_id': f'created_{table}_{len(self.tables[table])}', 'fields': dict(fields)}
+            self.tables[table].append(row)
+            return row
+        def update_record(self, table, record_id, fields):
+            for row in self.tables[table]:
+                if row['record_id'] == record_id:
+                    row['fields'].update(fields)
+                    return row
+            raise AssertionError(record_id)
+        def batch_create_records(self, table, records):
+            return [self.create_record(table, row['fields']) for row in records]
+        def batch_update_records(self, table, records):
+            return [self.update_record(table, row['record_id'], row['fields']) for row in records]
+
+    futu_cash = copy.deepcopy(tables['holdings'][2])
+    futu_cash['record_id'] = 'futu_cash_baseline'
+    futu_cash['fields'].update(broker='富途', quantity='100')
+    tables['holdings'].append(futu_cash)
+    storage = FeishuStorage(client=WireClient(tables))
+    positions = (
+        FutuPositionSnapshot('FUTU', 'Futu', 'STOCK', Decimal('2'), Decimal('10.1234'), 'USD', 'US', raw_code='US.FUTU', position_side='LONG'),
+        FutuPositionSnapshot('00700', 'Tencent', 'STOCK', Decimal('3'), Decimal('10.1244'), 'HKD', 'HK', raw_code='HK.00700', position_side='LONG'),
+        FutuPositionSnapshot('US.AAPL260220C200000', 'US option', 'OPTION', 1, Decimal('1.2345'), 'USD', 'US', contract_multiplier=100, raw_code='US.AAPL260220C200000', position_side='LONG'),
+        FutuPositionSnapshot('HK.TCH260226C600000', 'HK option', 'OPTION', 1, Decimal('2.3456'), 'HKD', 'HK', contract_multiplier=100, raw_code='HK.TCH260226C600000', position_side='LONG'),
+    )
+    snapshot = FutuPortfolioSnapshot(cash_by_currency={'CNY': 100, 'USD': None, 'HKD': None}, mmf=0,
+        positions=positions, complete_option_markets=frozenset({'US', 'HK'}), source='offline', source_snapshot_id='combined-sync', observed_at_utc='2026-01-17T06:00:00Z')
+    service = FutuBalanceSyncService(storage, provider=SimpleNamespace(fetch_portfolio=lambda: snapshot))
+    synced = service.sync_portfolio(account='lx', dry_run=False, confirm=True)
+    assert synced['success'], synced
+    reconciled = FutuSyncReconciler(storage, wait=lambda _: None).reconcile(snapshot, account='lx', broker='富途')
+    assert reconciled['status'] == 'trusted', reconciled
+    costs = {'FUTU': Decimal('10.1234'), '00700': Decimal('10.1244')}
+    for code, cost in costs.items():
+        assert storage.get_holding_fresh(code, 'lx', '富途').exact_avg_cost == cost
+    # Ensure synchronized rows also traverse both numeric JSON timestamp forms.
+    for index, row in enumerate(storage.client.tables['holdings']):
+        row['fields']['updated_at'] = 1765900000123 if index % 2 == 0 else 1765900000123.0
+    for raw in storage.get_raw_cash_flows(require_complete=True):
+        complete = CompletedCashFlowFacts.require(raw)
+        if complete.currency != 'CNY':
+            op_store.record_fx_confirmation(confirmation_id='fx-' + raw.record_id, record_id=raw.record_id,
+                source_hash=cash_flow_generated_fingerprint(complete), exchange_rate=str(complete.exchange_rate),
+                exchange_rate_date=complete.flow_date.isoformat(), exchange_rate_source='boc',
+                exchange_rate_evidence_type='provider', cny_amount=str(complete.cny_amount), confirmation={})
+    eff_store = CashFlowEffectStore(effects, data_dir=data)
+    _confirm_futu_cash_fingerprint(eff_store, storage=storage, account='lx')
+    CashFlowEffectService(storage=storage, store=eff_store, calendar=BusinessCalendarService(holidays=(), market_days=lambda day: {'CN': day.weekday() < 5, 'HK': day.weekday() < 5, 'US': day.weekday() < 5})).scan(enqueue_receipts=False)
+    for effect in eff_store.list_effects(latest_only=True):
+        if effect['effect_kind'] == 'cash_flow' and effect['state'] != 'applied':
+            eff_store.update_effect(effect['effect_id'], state='applied', event_type='offline_seed')
+    FutuSyncEvidenceStore(root=data / 'futu_sync_receipts').save('lx', 'combined-sync', {
+        'success': True, 'account': 'lx', 'sync_run_id': 'combined-sync',
+        'holdings_digest_version': FUTU_HOLDINGS_DIGEST_VERSION,
+        'holdings_digest': futu_holdings_digest(storage.get_holdings(account='lx', include_empty=True)),
+        'captured_at': '2026-01-17T06:00:00Z', 'synced_at_utc': '2026-01-17T06:00:00Z',
+    })
+    staging = tmp_path / 'combined.sqlite3'
+    import_feishu_to_sqlite(target_path=staging, feishu_storage=storage, dry_run=False, confirm=True,
+                            data_dir=data, effects_db_path=effects, futu_profiles={'lx': profile})
+    prices = _FrozenPriceFetcher()
+    prices._prices.update({
+        'FUTU': {'price': 20, 'cny_price': 144, 'currency': 'USD', 'exchange_rate': 7.2, 'source': 'offline'},
+        '00700': {'price': 30, 'cny_price': 27.6, 'currency': 'HKD', 'exchange_rate': .92, 'source': 'offline'},
+    })
+    def preflight_factory(backend):
+        reconciliation = HoldingsReconciliationService(storage=backend, futu_observer=lambda account: snapshot)
+        return HoldingsNavPreflightService(storage=backend, reconciliation=reconciliation)
+    def closes(symbols, fact_date, **kwargs):
+        assert fact_date.isoformat() == '2026-01-16'
+        return {code: {'price': '3.4567'} for code in symbols}
+    expected_status = 'covered_valid' if foreign_fx == 'valid_foreign_fx' else 'uncovered_zero_foreign_cash_flows'
+    def check(path, directory):
+        result = run_parity_check(sqlite_path=path, feishu_storage=storage, accounts=['lx', 'hb', 'sy'],
+            as_of_month='2026-01', price_fetcher=prices, calendar=BusinessCalendarService(holidays=(), market_days=lambda day: {'CN': day.weekday() < 5, 'HK': day.weekday() < 5, 'US': day.weekday() < 5}),
+            data_dir=directory, effects_db_path=directory / 'cash_flow_effects.sqlite3', operation_db_path=directory / 'pm_operation_state.sqlite3',
+            existing_nav_date='2026-01-15', calculable_nav_date='2026-01-16', include_l2=True, include_shadow=True,
+            now_utc=datetime(2026, 1, 17, 6, tzinfo=UTC), holdings_preflight_factory=preflight_factory, option_close_fetcher=closes)
+        assert result['ok'], json.dumps({k: result[k] for k in ('l1', 'shadow', 'l2')}, default=str, ensure_ascii=False)
+        assert result['l1']['row_diff_count'] == 0
+        shadow = result['shadow']
+        assert shadow['effect_diff_count'] == shadow['fx_diff_count'] == shadow['new_or_changed_vs_baseline_count'] == 0
+        assert shadow['historical_fx_confirmation_count'] == (2 if foreign_fx == 'valid_foreign_fx' else 0)
+        assert shadow['fx_confirmation_coverage']['source_foreign_count'] == (2 if foreign_fx == 'valid_foreign_fx' else 0)
+        assert shadow['fx_confirmation_coverage']['status'] == expected_status
+        assert result['coverage']['foreign_fx_covered'] is (foreign_fx == 'valid_foreign_fx')
+        l2 = result['l2']
+        assert l2['verified_case_count'] == l2['route_case_count'] == 25
+        assert len({row['url'].split('?')[0] for row in l2['route_summary'].values() if row['url'].startswith('/api/v1/')}) == 13
+        assert all(row['passed'] for row in l2['route_summary'].values())
+        assert l2['nav_precheck']['scenario_b']['window_ready'] is True
+        plans = l2['nav_scenarios']
+        assert plans['feishu'] == plans['sqlite']
+        assert [row['status'] for row in plans['sqlite']['scenario_a_existing_final']['items']] == ['skipped_existing_nav'] * 3
+        for row in plans['sqlite']['scenario_b_calculable_day']['items']:
+            assert row['status'] == 'dry_run'
+            assert all(row[key] is not None for key in ('nav', 'shares', 'snapshot_plan_digest'))
+        from datetime import date
+        from src.app.snapshot_service import SnapshotService
+        backend = SqliteStorage(db_path=path, data_dir=directory)
+        for code, cost in costs.items():
+            assert backend.get_holding_fresh(code, 'lx', '富途').exact_avg_cost == cost
+        normalized = PortfolioManager(backend, price_fetcher=prices).calculate_normalized_valuation(
+            account='lx', holdings=backend.get_holdings(account='lx', include_empty=True), option_nav_date=date(2026, 1, 16), option_close_now_utc=datetime(2026, 1, 17, 6, tzinfo=UTC),
+            option_close_fetcher=closes, calendar=BusinessCalendarService(holidays=(), market_days=lambda day: {'CN': True, 'HK': True, 'US': True}))
+        plan = SnapshotService(backend, data_dir=directory).plan_exact_set(account='lx', as_of='2026-01-16', normalized_valuation=normalized)
+        for code, cost in costs.items():
+            assert next(row for row in plan.desired if row.asset_id == code).exact_avg_cost == cost
+        assert plan.plan_digest == next(row['snapshot_plan_digest'] for row in plans['sqlite']['scenario_b_calculable_day']['items'] if row['account'] == 'lx')
+        return plans['sqlite']['scenario_b_calculable_day']
+    first = check(staging, data)
+    assert check(staging, data) == first
+    bundle = tmp_path / 'combined_recovery'
+    backup_consistent_recovery(out_dir=bundle, data_dir=data, db_path=staging, effects_db_path=effects, operation_db_path=operation)
+    restored = tmp_path / 'empty_restored'
+    restore_consistent_recovery(from_dir=bundle, target_data_dir=restored, verify_only=False, confirm=True)
+    assert check(restored / 'portfolio.sqlite3', restored) == first

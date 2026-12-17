@@ -9,7 +9,7 @@ import logging
 import time
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Mapping, Optional
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -63,6 +63,15 @@ def _pricing_time(value: Any) -> datetime | None:
             if parsed is None:
                 return None
     return parsed.replace(tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+
+
+def _non_futu_raw_sort_key(record: Any) -> tuple[str, str, str]:
+    fields = getattr(record, "raw_fields", None)
+    if not isinstance(fields, Mapping):
+        fields = {}
+    return (str(fields.get("broker") or "").strip(),
+            str(fields.get("asset_id") or "").strip(),
+            str(getattr(record, "record_id", "") or "").strip())
 
 
 class PortfolioService:
@@ -366,6 +375,7 @@ class PortfolioService:
                     broker_rows: Dict[tuple[str, str], int] = {}
                     selected = []
                     source_rows[account] = []
+                    raw_records = sorted(raw_records, key=_non_futu_raw_sort_key)
                     for record in raw_records:
                         fields = getattr(record, "raw_fields", None)
                         if (
@@ -382,7 +392,7 @@ class PortfolioService:
                             "broker": broker,
                             "classification": classification,
                             "source_read_at_utc": read_at.isoformat(),
-                            "record_updated_at": str(fields.get("updated_at")) if fields.get("updated_at") else "unknown",
+                            "record_updated_at": str(fields.get("updated_at")) if fields.get("updated_at") not in (None, "") else "unknown",
                         })
                         if classification == "futu":
                             counts["excluded_futu"] += 1
@@ -404,7 +414,7 @@ class PortfolioService:
                             raise ValueError("holdings conversion changed source identity")
                         included_source[account][(holding.broker, holding.asset_id)] = {
                             "source_read_at_utc": read_at.isoformat(),
-                            "record_updated_at": str(record.raw_fields.get("updated_at")) if record.raw_fields.get("updated_at") else "unknown",
+                            "record_updated_at": str(record.raw_fields.get("updated_at")) if record.raw_fields.get("updated_at") not in (None, "") else "unknown",
                             "record_id": record.record_id,
                         }
                     nonzero_holdings = []
@@ -691,6 +701,7 @@ class PortfolioService:
             "warnings": list(dict.fromkeys(warnings)),
         }
         if holdings_scope == "non_futu":
+            result["quotes"].sort(key=lambda q: (str(q.get("code") or "").upper(), str(q.get("currency") or "").upper()))
             freshness = self._non_futu_valuation_freshness(result, source_read_times)
             result["quality_issues"] = freshness.pop("row_issues")
             result["freshness"] = freshness

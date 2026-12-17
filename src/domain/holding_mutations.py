@@ -366,6 +366,8 @@ def holding_state_digest(holding: Optional[Holding]) -> str:
         return EMPTY_HOLDING_DIGEST
     identity = HoldingIdentity.from_holding(holding)
     values = holding_values(holding)
+    values["quantity"] = canonical_holding_decimal_text(holding.exact_quantity, field_name="quantity")
+    values["avg_cost"] = (canonical_holding_decimal_text(holding.exact_avg_cost, field_name="avg_cost") if holding.exact_avg_cost is not None else None)
     if values["contract_multiplier"] is None:
         del values["contract_multiplier"]
     return _digest({

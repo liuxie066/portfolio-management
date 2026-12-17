@@ -160,7 +160,7 @@ class HoldingSnapshot(BaseModel):
             return None
         if self._exact_avg_cost is not None:
             return self._exact_avg_cost
-        return Decimal(str(self.avg_cost)).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+        return Decimal(str(self.avg_cost))
 
     @field_validator(
         'as_of', 'account', 'asset_id', 'broker', 'currency', 'dedup_key',
@@ -210,13 +210,13 @@ class HoldingSnapshot(BaseModel):
 
     @field_validator('avg_cost', mode='before')
     @classmethod
-    def _quantize_avg_cost(cls, v):
+    def _preserve_avg_cost_precision(cls, v):
         if v is None:
             return None
         value = Decimal(str(v))
         if not value.is_finite():
             raise ValueError('avg_cost must be a finite number')
-        return _quantize_decimal(value, MONEY_QUANT)
+        return float(value)
 
     def _check_replayable_market_value(self):
         if (self.price == 0) != (self.cny_price == 0) or (

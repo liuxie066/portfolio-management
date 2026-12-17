@@ -15,6 +15,7 @@ from src.process_lock import nav_history_lock_key, process_lock
 from src.time_utils import bj_today
 
 from ..connection import (
+    decode_source_timestamp,
     SqliteConnectionManager,
     canonical_decimal_text,
     parse_strict_decimal,
@@ -672,7 +673,7 @@ class SqliteNavHistoryRepository:
             states: Dict[str, Dict[str, Any]] = {}
             for field in NAV_CANONICAL_FIELDS:
                 if field == "updated_at":
-                    raw_val = row["source_updated_at"]
+                    raw_val = decode_source_timestamp(row, raw_col="source_updated_at_raw_json", text_col="source_updated_at")
                     if raw_val in (None, ""):
                         states[field] = {"state": "null"}
                     else:

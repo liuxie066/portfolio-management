@@ -75,3 +75,9 @@ identity on the durable endpoint; never fall back to legacy acceptance. Existing
 historical attempted-only OM rows remain uncertain and are not auto-replayed.
 The contract release validator rejects this unreleased manifest; normal export
 and SHA checks validate source review without creating a tag or Release.
+
+For `holdings_scope=non_futu`, valuation evidence source rows and holdings use
+stable `(broker, asset_id, record_id)` order. Quotes use `(code.upper(),
+currency.upper())` order. Source `record_updated_at` values retain their original
+representation and precision; absent values are `unknown`. This ordering does
+not change the response schema.

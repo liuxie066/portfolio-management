@@ -74,7 +74,7 @@ class _Storage:
 
 
 def test_readback_immediate_match_never_waits() -> None:
-    storage = _Storage([[_holding("FUTU", 10, avg_cost=100.13)]])
+    storage = _Storage([[_holding("FUTU", 10, avg_cost=100.126)]])
     waits = []
     result = FutuSyncReconciler(storage, wait=waits.append).reconcile(
         _snapshot(),
@@ -90,8 +90,8 @@ def test_readback_immediate_match_never_waits() -> None:
 
 def test_first_mismatch_then_read_only_retry_recovers() -> None:
     storage = _Storage([
-        [_holding("FUTU", 9, avg_cost=100.13)],
-        [_holding("FUTU", 10, avg_cost=100.13)],
+        [_holding("FUTU", 9, avg_cost=100.126)],
+        [_holding("FUTU", 10, avg_cost=100.126)],
     ])
     waits = []
     result = FutuSyncReconciler(storage, wait=waits.append).reconcile(
@@ -175,7 +175,7 @@ def test_explicit_zero_requires_fresh_average_cost_clear() -> None:
 
 
 def test_missing_aggregate_cash_is_untrusted_without_cash_retry() -> None:
-    storage = _Storage([[_holding("FUTU", 10, avg_cost=100.13)]])
+    storage = _Storage([[_holding("FUTU", 10, avg_cost=100.126)]])
     storage.cash.pop("CNY-CASH")
     waits = []
 
@@ -203,7 +203,7 @@ def test_missing_aggregate_cash_is_untrusted_without_cash_retry() -> None:
 
 
 def test_invalid_aggregate_cash_shape_is_untrusted_without_value_comparison() -> None:
-    storage = _Storage([[_holding("FUTU", 10, avg_cost=100.13)]])
+    storage = _Storage([[_holding("FUTU", 10, avg_cost=100.126)]])
     storage.cash["CNY-CASH"] = SimpleNamespace(
         asset_id="CNY-CASH",
         account="lx",
@@ -245,7 +245,7 @@ def test_balance_readback_observes_futu_cash_without_comparing_amounts() -> None
 
 def test_fresh_remote_mismatch_cannot_be_trusted_from_matching_cache() -> None:
     storage = _Storage([[_holding("FUTU", 9, avg_cost=99)]])
-    cached = [_holding("FUTU", 10, avg_cost=100.13)]
+    cached = [_holding("FUTU", 10, avg_cost=100.126)]
     storage.get_holdings = lambda **_kwargs: cached
 
     result = FutuSyncReconciler(
@@ -261,12 +261,12 @@ def test_fresh_remote_mismatch_cannot_be_trusted_from_matching_cache() -> None:
 
 
 def test_fresh_read_failure_is_unavailable_and_never_falls_back_to_cache() -> None:
-    storage = _Storage([[_holding("FUTU", 10, avg_cost=100.13)]])
+    storage = _Storage([[_holding("FUTU", 10, avg_cost=100.126)]])
     storage.get_holdings_fresh = lambda **_kwargs: (_ for _ in ()).throw(
         RuntimeError("remote unavailable")
     )
     storage.get_holdings = lambda **_kwargs: [
-        _holding("FUTU", 10, avg_cost=100.13)
+        _holding("FUTU", 10, avg_cost=100.126)
     ]
 
     result = FutuSyncReconciler(
@@ -280,3 +280,23 @@ def test_fresh_read_failure_is_unavailable_and_never_falls_back_to_cache() -> No
         verdict["reason_code"]
         for verdict in result["datasets"].values()
     } == {"REPOSITORY_READ_FAILED"}
+
+
+def test_exact_only_position_stubs_do_not_read_float_compatibility_fields():
+    from decimal import Decimal
+    expected = SimpleNamespace(asset_id="FUTU", security_type="STOCK", exact_quantity=Decimal("10"), exact_average_cost=Decimal("10.1234"))
+    stored = SimpleNamespace(asset_id="FUTU", account="lx", broker="富途", asset_type=AssetType.US_STOCK, record_id="rec_futu", exact_quantity=Decimal("10"), exact_avg_cost=Decimal("10.1234"))
+    result = FutuSyncReconciler(_Storage([[stored]]))._read_and_compare(
+        SimpleNamespace(positions=(expected,), mmf=200), account="lx", broker="富途")
+    assert result["pm.holdings_quantity"]["status"] == "trusted"
+    assert result["pm.cost_basis"]["status"] == "trusted"
+
+
+def test_missing_exact_quantity_preserves_zero_quantity_cost_semantics():
+    from decimal import Decimal
+    expected = FutuPositionSnapshot("FUTU", "Futu", "STOCK", None, Decimal("10.1234"), "USD", "US")
+    stored = _holding("FUTU", 0, avg_cost=None)
+    result = FutuSyncReconciler(_Storage([[stored]]))._read_and_compare(
+        SimpleNamespace(positions=(expected,), mmf=200), account="lx", broker="富途")
+    assert result["pm.holdings_quantity"]["status"] == "trusted"
+    assert result["pm.cost_basis"]["status"] == "trusted"

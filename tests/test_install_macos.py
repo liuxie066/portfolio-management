@@ -343,7 +343,7 @@ def test_macos_sqlite_preflight_skips_events_status_and_executes_cleanly(tmp_pat
     doctor_ok = json.loads(proc_ok.stdout)
     assert doctor_ok["success"] is True
     assert doctor_ok["storage_backend"] == "sqlite"
-    assert doctor_ok["sqlite_schema_version"] == 1
+    assert doctor_ok["sqlite_schema_version"] == 2
 
     # Direct invocation of macos_preflight.sh on SQLite also skips events status and exits 0.
     script_proc = subprocess.run(

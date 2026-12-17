@@ -18,7 +18,7 @@ from __future__ import annotations
 from collections import defaultdict
 from contextlib import contextmanager
 import copy
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import inspect
@@ -63,7 +63,6 @@ from src.domain.holding_values import canonical_holding_number, holding_broker_s
 from src.models import (
     AssetClass,
     AssetType,
-    DATETIME_FORMAT,
     Industry,
 )
 from src.process_lock import host_quiesce_exclusive, validate_quiesce_timeout
@@ -81,6 +80,7 @@ from src.storage.sqlite.backup import (
     backup_consistent_recovery,
 )
 from src.storage.sqlite.connection import (
+    encode_source_timestamp,
     NumericDomainError,
     SqliteConnectionManager,
     canonical_decimal_text,
@@ -401,32 +401,6 @@ def _parse_feishu_iso_date(value: Any, *, field_name: str) -> str:
         resolved = parsed_dt.astimezone(BEIJING_TZ).date() if parsed_dt.tzinfo else parsed_dt.date()
         return resolved.isoformat()
     raise ValueError(f"unsupported {field_name} type: {type(value).__name__}")
-
-
-def _preserve_source_timestamp(value: Any) -> tuple[Optional[str], Optional[str]]:
-    """Preserve original source timestamp (including NULL) without using import time.
-
-    Returns ``(stored_text, normalization_note)``.
-    """
-    if value is None:
-        return None, None
-    if isinstance(value, bool):
-        raise ValueError(f"invalid timestamp value: {value!r}")
-    if isinstance(value, (int, float, Decimal)):
-        dt = datetime.fromtimestamp(float(value) / 1000.0, tz=BEIJING_TZ).replace(tzinfo=None)
-        rendered = dt.strftime(DATETIME_FORMAT)
-        return rendered, f"ms_timestamp({value})->{rendered}"
-    if isinstance(value, datetime):
-        dt = value.astimezone(BEIJING_TZ).replace(tzinfo=None) if value.tzinfo else value
-        rendered = dt.strftime(DATETIME_FORMAT)
-        return rendered, None
-    if isinstance(value, date):
-        return value.isoformat(), None
-    if isinstance(value, str):
-        if value == "":
-            return None, "empty_string->NULL"
-        return value, None
-    raise ValueError(f"unsupported timestamp value: {value!r}")
 
 
 def _normalize_broker_nfkc_key(raw_broker: str) -> str:
@@ -1301,7 +1275,7 @@ def _parse_and_audit_tables(
         legacy_created_at: Optional[str] = None
         legacy_updated_at: Optional[str] = None
         try:
-            legacy_created_at, created_note = _preserve_source_timestamp(fields.get("created_at"))
+            legacy_created_at, legacy_created_at_raw_json, created_note = encode_source_timestamp(fields.get("created_at"))
             if created_note:
                 format_notes.append({
                     "table": "holdings",
@@ -1309,7 +1283,7 @@ def _parse_and_audit_tables(
                     "field": "created_at",
                     "note": created_note,
                 })
-            legacy_updated_at, updated_note = _preserve_source_timestamp(fields.get("updated_at"))
+            legacy_updated_at, legacy_updated_at_raw_json, updated_note = encode_source_timestamp(fields.get("updated_at"))
             if updated_note:
                 format_notes.append({
                     "table": "holdings",
@@ -1359,7 +1333,9 @@ def _parse_and_audit_tables(
                 "industry": industry_val,
                 "tag_json": json.dumps(tags_list, ensure_ascii=False, separators=(",", ":")),
                 "legacy_created_at": legacy_created_at,
+                "legacy_created_at_raw_json": legacy_created_at_raw_json,
                 "legacy_updated_at": legacy_updated_at,
+                "legacy_updated_at_raw_json": legacy_updated_at_raw_json,
             })
 
     for (acc, brk, aid), rids in sorted(seen_holding_keys.items()):
@@ -1619,7 +1595,7 @@ def _parse_and_audit_tables(
 
         source_updated_at: Optional[str] = None
         try:
-            source_updated_at, upd_note = _preserve_source_timestamp(fields.get("updated_at"))
+            source_updated_at, source_updated_at_raw_json, upd_note = encode_source_timestamp(fields.get("updated_at"))
             if upd_note:
                 format_notes.append({
                     "table": "cash_flow",
@@ -1735,6 +1711,7 @@ def _parse_and_audit_tables(
                 "source": source_val,
                 "remark": remark_val,
                 "source_updated_at": source_updated_at,
+                "source_updated_at_raw_json": source_updated_at_raw_json,
             }
             if missing_system_fields:
                 pending_reconcile_rows.append({
@@ -1927,7 +1904,7 @@ def _parse_and_audit_tables(
 
         source_updated_at: Optional[str] = None
         try:
-            source_updated_at, upd_note = _preserve_source_timestamp(fields.get("updated_at"))
+            source_updated_at, source_updated_at_raw_json, upd_note = encode_source_timestamp(fields.get("updated_at"))
             if upd_note:
                 format_notes.append({
                     "table": "nav_history",
@@ -1964,6 +1941,7 @@ def _parse_and_audit_tables(
                 **numeric_values,
                 "details_json": details_json,
                 "source_updated_at": source_updated_at,
+                "source_updated_at_raw_json": source_updated_at_raw_json,
             })
             nav_details_raw_texts[rid] = details_raw_text
 
@@ -3101,6 +3079,14 @@ def import_feishu_to_sqlite(
                     ),
                 )
 
+            for table, columns in (("holdings", ("legacy_created_at_raw_json", "legacy_updated_at_raw_json")),
+                                   ("cash_flow", ("source_updated_at_raw_json",)),
+                                   ("nav_history", ("source_updated_at_raw_json",))):
+                for row in normalized[table]:
+                    assignments = ", ".join(f"{column} = ?" for column in columns)
+                    conn.execute(f"UPDATE {table} SET {assignments} WHERE record_id = ?",
+                                 tuple(row[column] for column in columns) + (row["record_id"],))
+
             # 5. Insert holdings_snapshot
             for row in normalized["holdings_snapshot"]:
                 conn.execute(
@@ -3353,15 +3339,21 @@ def _copy_workflow_state_to_isolated_dir(
     return dest_effects, dest_op
 
 
-def _evaluate_foreign_fx_confirmations(
+def _evaluate_foreign_fx_confirmations_detailed(
     storage: Any,
     operation_store: Optional[OperationStateStore],
 ) -> Dict[str, Dict[str, Any]]:
     raw_rows = storage.get_raw_cash_flows(require_complete=True)
     results: Dict[str, Dict[str, Any]] = {}
+    foreign_count = 0
+    incomplete = []
     for raw in sorted(raw_rows, key=lambda r: r.record_id):
+        if str(raw.raw_fields.get("currency") or "").strip().upper() == "CNY":
+            continue
+        foreign_count += 1
         completed, _issues = CompletedCashFlowFacts.validate(raw)
-        if completed is None or completed.currency == "CNY":
+        if completed is None:
+            incomplete.append(raw.record_id)
             continue
         latest_conf = (
             operation_store.latest_fx_confirmation(completed.record_id)
@@ -3376,7 +3368,32 @@ def _evaluate_foreign_fx_confirmations(
             "cny_amount": completed.cny_amount,
         }
         results[completed.record_id] = evaluate_cash_flow_fx_confirmation(row_dict, latest_conf)
-    return results
+    invalid = [item for item in results.values() if not item.get("valid")]
+    return {
+        "source_foreign_count": foreign_count,
+        "complete_foreign_count": len(results),
+        "incomplete_foreign_record_ids": incomplete,
+        "checked_count": len(results), "evaluations": results,
+        "valid_count": len(results) - len(invalid), "invalid_count": len(invalid),
+        "invalid_reasons": invalid,
+    }
+
+
+def _evaluate_foreign_fx_confirmations(storage, operation_store):
+    return _evaluate_foreign_fx_confirmations_detailed(storage, operation_store)["evaluations"]
+
+
+def _foreign_fx_coverage(detail, diffs):
+    if diffs:
+        status = "parity_mismatch"
+    elif detail["source_foreign_count"] == 0:
+        status = "uncovered_zero_foreign_cash_flows"
+    elif (not detail["incomplete_foreign_record_ids"] and detail["invalid_count"] == 0
+          and detail["valid_count"] == detail["source_foreign_count"]):
+        status = "covered_valid"
+    else:
+        status = "unverified_invalid_confirmations"
+    return {**detail, "status": status, "covered": status == "covered_valid"}
 
 
 def _count_fx_confirmations(op_db_path: Optional[Path]) -> int:
@@ -3533,6 +3550,11 @@ def _compute_portfolio_effects_input_digests(sqlite_path: Path) -> Dict[str, str
                 """
             ).fetchall()
         ]
+        if any(r["name"] == "source_updated_at_raw_json" for r in conn.execute("PRAGMA table_info(cash_flow)")):
+            raw_timestamps = {r["record_id"]: r["source_updated_at_raw_json"]
+                              for r in conn.execute("SELECT record_id, source_updated_at_raw_json FROM cash_flow")}
+            for row in cf_rows:
+                row["source_updated_at_raw_json"] = raw_timestamps[row["record_id"]]
         cash_holdings_rows = [
             dict(r)
             for r in conn.execute(
@@ -3656,7 +3678,9 @@ def run_shadow_workflow_parity(
                 futu_provider_factory=_forbid_futu_provider,
             ).scan(enqueue_receipts=False)
             feishu_op_store = OperationStateStore(feishu_op_path, read_only=True, data_dir=feishu_dir)
-            feishu_fx_eval = _evaluate_foreign_fx_confirmations(feishu_storage, feishu_op_store)
+            feishu_fx_detail = _evaluate_foreign_fx_confirmations_detailed(feishu_storage, feishu_op_store)
+            feishu_fx_eval = feishu_fx_detail["evaluations"]
+            post_fx_count_feishu = _count_fx_confirmations(feishu_op_path)
 
         with _isolated_data_dir_env(
             sqlite_dir,
@@ -3674,7 +3698,8 @@ def run_shadow_workflow_parity(
                 futu_provider_factory=_forbid_futu_provider,
             ).scan(enqueue_receipts=False)
             sqlite_op_store = OperationStateStore(sqlite_op_path, read_only=True, data_dir=sqlite_dir)
-            sqlite_fx_eval = _evaluate_foreign_fx_confirmations(sqlite_storage, sqlite_op_store)
+            sqlite_fx_detail = _evaluate_foreign_fx_confirmations_detailed(sqlite_storage, sqlite_op_store)
+            sqlite_fx_eval = sqlite_fx_detail["evaluations"]
 
         feishu_chains = _read_effects_snapshot(feishu_eff_path)
         sqlite_chains = _read_effects_snapshot(sqlite_eff_path)
@@ -3739,6 +3764,11 @@ def run_shadow_workflow_parity(
 
         # Compare FX confirmation evaluations on foreign cash flows
         fx_diffs: List[Dict[str, Any]] = []
+        if feishu_fx_detail != sqlite_fx_detail:
+            fx_diffs.append({"reason": "foreign_fx_coverage_mismatch"})
+        if post_fx_count_feishu != pre_fx_count:
+            fx_diffs.append({"reason": "feishu_historical_fx_confirmation_count_changed",
+                             "before": pre_fx_count, "after": post_fx_count_feishu})
         if post_fx_count_sqlite != pre_fx_count:
             fx_diffs.append({
                 "reason": "historical_fx_confirmation_count_changed",
@@ -3825,6 +3855,7 @@ def run_shadow_workflow_parity(
         "new_or_changed_vs_baseline": new_or_changed_vs_baseline,
         "historical_fx_confirmation_count": post_fx_count_sqlite,
         "foreign_cash_flow_checked_count": len(sqlite_fx_eval),
+        "fx_confirmation_coverage": _foreign_fx_coverage(sqlite_fx_detail, fx_diffs),
         "fx_diff_count": len(fx_diffs),
         "fx_diffs": fx_diffs,
         "feishu_scan_summary": {
@@ -3888,7 +3919,9 @@ def _read_sqlite_normalized_tables(sqlite_path: Path) -> Dict[str, List[Dict[str
                     separators=(",", ":"),
                 ),
                 "legacy_created_at": r["legacy_created_at"],
+                "legacy_created_at_raw_json": r["legacy_created_at_raw_json"] if "legacy_created_at_raw_json" in r.keys() else None,
                 "legacy_updated_at": r["legacy_updated_at"],
+                "legacy_updated_at_raw_json": r["legacy_updated_at_raw_json"] if "legacy_updated_at_raw_json" in r.keys() else None,
             }
             for r in h_rows
         ]
@@ -3918,6 +3951,7 @@ def _read_sqlite_normalized_tables(sqlite_path: Path) -> Dict[str, List[Dict[str
                 "source": r["source"],
                 "remark": r["remark"],
                 "source_updated_at": r["source_updated_at"],
+                "source_updated_at_raw_json": r["source_updated_at_raw_json"] if "source_updated_at_raw_json" in r.keys() else None,
             }
             for r in cf_rows
         ]
@@ -3938,6 +3972,7 @@ def _read_sqlite_normalized_tables(sqlite_path: Path) -> Dict[str, List[Dict[str
                 "date": str(r["date"]),
                 "details_json": details_norm,
                 "source_updated_at": r["source_updated_at"],
+                "source_updated_at_raw_json": r["source_updated_at_raw_json"] if "source_updated_at_raw_json" in r.keys() else None,
             }
             for col in _NAV_NUMERIC_COLUMNS:
                 raw_v = r[col]
@@ -4405,12 +4440,6 @@ class _FrozenParityPriceFetcher:
                 missing.append(code)
         if missing:
             fetched = self._base.fetch_batch(missing, *args, **kwargs) or {}
-            # Normalize fetched_at to one uniform batch timestamp if base returned multiple.
-            batch_ts: Optional[str] = None
-            for item in fetched.values():
-                if isinstance(item, Mapping) and isinstance(item.get("fetched_at"), str):
-                    batch_ts = item["fetched_at"]
-                    break
             for code in missing:
                 key = str(code).upper()
                 raw_item = fetched.get(code)
@@ -4423,8 +4452,6 @@ class _FrozenParityPriceFetcher:
                     self._quote_cache[key] = None
                 else:
                     copied = copy.deepcopy(dict(raw_item))
-                    if batch_ts is not None and "fetched_at" in copied:
-                        copied["fetched_at"] = batch_ts
                     self._quote_cache[key] = copied
 
         out: Dict[str, Dict[str, Any]] = {}
@@ -4577,6 +4604,67 @@ def _validate_iso_date_arg(raw: Optional[str], *, label: str) -> str:
     return text
 
 
+def _extract_sanitized_nav_diagnostic(item):
+    categories = {"option_market_session_not_closed", "option_calendar_unavailable", "option_fx_stale",
+                  "option_close_unavailable", "missing_snapshot_price", "holdings_preflight_failed", "cash_flow_dataset_blocked", "unexpected_error"}
+    stages = {"futu_sync", "holdings_preflight", "valuation_replay", "valuation_snapshot",
+              "cash_flow_dataset", "snapshot_authority", "record_nav"}
+    failure = item.get("failure") or {}
+    diagnostic = {"account": item.get("account"),
+                  "status": item.get("status") if item.get("status") in {"failed", "dry_run", "skipped_existing_nav", "holdings_preflight_failed", "recorded", "written", "partial", "holdings_confirmation_required", "holdings_evidence_unavailable", "nav_history_duplicate"} else "other",
+                  "stage": item.get("stage") if item.get("stage") in stages else None}
+    for key in ("first_error_category", "final_error_category"):
+        diagnostic[key] = failure.get(key) if failure.get(key) in categories else None
+        if diagnostic[key] is None and failure.get("code") in {"CASH_FLOW_DATASET_SCOPE_MISMATCH", "CASH_FLOW_DATASET_BLOCKED", "CASH_FLOW_EFFECT_GATE_INCOMPLETE"}:
+            diagnostic[key] = "cash_flow_dataset_blocked"
+    diagnostic["first_error_market"] = failure.get("first_error_market") if failure.get("first_error_market") in {"US", "HK"} else None
+    count = failure.get("missing_price_count")
+    diagnostic["missing_price_count"] = count if type(count) is int and count >= 0 else None
+    exception = failure.get("exception_type")
+    diagnostic["exception_type"] = exception if exception in {"ValueError", "RuntimeError", "TypeError", "KeyError", "TimeoutError", "PermissionError", "CashFlowDatasetRefusal", "HoldingsIntegrityError", "HoldingMutationProofError"} else None
+    preflight = (item.get("holdings_preflight") or {}).get("status")
+    diagnostic["preflight_status"] = preflight if preflight in {"valid", "valid_with_warnings", "holdings_confirmation_required", "holdings_preflight_failed", "holdings_evidence_unavailable", "passed", "failed", "ok", "blocked", "skipped"} else None
+    return diagnostic
+
+
+def _build_nav_parity_precheck(storage, accounts, existing_date, calculable_date, *, calendar, now_utc):
+    from zoneinfo import ZoneInfo
+    from src.app.nav_finality import evaluate_nav_finality
+    from src.app.nav_valuation_evidence_service import evaluate_option_market_session
+
+    def finalized(account, day):
+        row = storage.get_nav_on_date(account, date.fromisoformat(day))
+        return bool(row and evaluate_nav_finality(dict(row.details or {}), target_date=date.fromisoformat(day)).eligible)
+
+    final_a = [a for a in accounts if finalized(a, existing_date)]
+    final_b = [a for a in accounts if finalized(a, calculable_date)]
+    context = {}
+    markets = set()
+    for account in accounts:
+        options = [h for h in storage.get_holdings(account)
+                   if h.quantity != 0 and getattr(h.asset_type, "value", h.asset_type) == "option"]
+        option_markets = set()
+        for holding in options:
+            market, separator, contract = str(holding.asset_id or "").partition(".")
+            option_markets.add(market if separator == "." and contract.strip() and market in {"US", "HK"} else "INVALID")
+        option_markets = sorted(option_markets)
+        markets.update(option_markets)
+        try:
+            config.get_futu_profile(account)
+            has_profile = True
+        except (ValueError, TypeError):
+            has_profile = False
+        context[account] = {"has_futu_profile": has_profile, "has_nonzero_options": bool(options), "option_markets": option_markets}
+    sessions = [evaluate_option_market_session(m, date.fromisoformat(calculable_date), calendar=calendar, now_utc=now_utc) for m in sorted(markets - {"INVALID"})]
+    issues = [{"code": x["reason"], "market": x["market"], "session_date": x["session_date"]} for x in sessions if not x["eligible"]]
+    if "INVALID" in markets:
+        issues.append({"code": "invalid_option_market", "market": "INVALID", "session_date": None})
+    calendar_b = calendar.explain(calculable_date)
+    return {"checked_at_utc": now_utc.isoformat(), "beijing_date": now_utc.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat(), "timezone": "Asia/Shanghai",
+            "scenario_a": {"date": existing_date, "calendar": calendar.explain(existing_date), "finalized_accounts": final_a, "non_finalized_accounts": [a for a in accounts if a not in final_a], "all_finalized": len(final_a) == len(accounts)},
+            "scenario_b": {"date": calculable_date, "calendar": calendar_b, "already_finalized_accounts": final_b, "unfinalized_accounts": [a for a in accounts if a not in final_b], "none_finalized": not final_b, "account_context": context, "option_market_sessions": sessions, "window_ready": calendar_b.get("business_day") is True and not final_b and not issues, "window_issues": issues}}
+
+
 def verify_l2_parity(
     *,
     feishu_storage: Any,
@@ -4584,6 +4672,9 @@ def verify_l2_parity(
     accounts: Sequence[str],
     as_of_month: str,
     price_fetcher: Any = None,
+    now_utc: Optional[datetime] = None,
+    holdings_preflight_factory: Optional[Callable[[Any], Any]] = None,
+    option_close_fetcher: Optional[Callable[..., Any]] = None,
     calendar: Optional[BusinessCalendarService] = None,
     data_dir: Optional[Path | str] = None,
     effects_db_path: Optional[Path | str] = None,
@@ -4696,6 +4787,27 @@ def verify_l2_parity(
         else _pf_mod.PriceFetcher(cache_writes=False)
     )
     frozen_price_fetcher = _FrozenParityPriceFetcher(base_price_fetcher)
+    frozen_price_fetcher.fetch_exchange_rates_with_evidence()
+    prefetch_storage = SqliteStorage(db_path=resolved_sqlite, data_dir=resolved_data)
+    all_codes: set[str] = set()
+    name_map: Dict[str, str] = {}
+    asset_type_map: Dict[str, Any] = {}
+    for account in target_accounts:
+        for holding in prefetch_storage.get_holdings(account):
+            if holding.quantity == 0 or getattr(holding.asset_type, "value", holding.asset_type) == "option":
+                continue
+            all_codes.add(holding.asset_id)
+            for key in (holding.asset_id, holding.asset_id.upper()):
+                name_map[key] = holding.asset_name
+                asset_type_map[key] = holding.asset_type
+    if all_codes:
+        frozen_price_fetcher.fetch_batch(sorted(all_codes), name_map=name_map, asset_type_map=asset_type_map)
+
+
+    resolved_now_utc = now_utc or datetime.now(UTC)
+    nav_precheck = _build_nav_parity_precheck(prefetch_storage, target_accounts, validated_existing_nav_date,
+                                            validated_calculable_nav_date, calendar=frozen_calendar, now_utc=resolved_now_utc)
+    nav_diagnostics: Dict[str, Any] = {}
 
     # Build the 13 OM V1 HTTP test cases with explicit expected status, V1 header & semantic checks (v7 §5.1).
     http_cases: List[Dict[str, Any]] = [
@@ -5070,6 +5182,9 @@ def verify_l2_parity(
                     portfolio=portfolio,
                     default_account=primary_account,
                     calendar=frozen_calendar,
+                    option_close_now_utc=resolved_now_utc,
+                    option_close_fetcher=option_close_fetcher,
+                    holdings_preflight=holdings_preflight_factory(storage) if holdings_preflight_factory else None,
                     valuation_evidence_store=NavValuationEvidenceStore(
                         root=iso_dir / "nav_valuation_evidence"
                     ),
@@ -5111,6 +5226,10 @@ def verify_l2_parity(
                     ],
                 }
 
+                nav_diagnostics[backend_name] = {
+                    "scenario_a": [_extract_sanitized_nav_diagnostic(item) for item in res_a.get("items", [])],
+                    "scenario_b": [_extract_sanitized_nav_diagnostic(item) for item in res_b.get("items", [])],
+                }
                 backend_outputs[backend_name] = {
                     "routes": route_results,
                     "nav_scenarios": nav_scenarios,
@@ -5315,6 +5434,8 @@ def verify_l2_parity(
         "baseline_blockers": baseline_blockers,
         "nav_diff_count": len(nav_diffs),
         "nav_diffs": nav_diffs,
+        "nav_precheck": nav_precheck,
+        "nav_diagnostics": nav_diagnostics,
         "nav_scenarios": {
             "feishu": f_nav,
             "sqlite": s_nav,
@@ -5330,6 +5451,9 @@ def run_parity_check(
     accounts: Optional[Sequence[str]] = None,
     as_of_month: Optional[str] = None,
     price_fetcher: Any = None,
+    now_utc: Optional[datetime] = None,
+    holdings_preflight_factory: Optional[Callable[[Any], Any]] = None,
+    option_close_fetcher: Optional[Callable[..., Any]] = None,
     calendar: Optional[BusinessCalendarService] = None,
     data_dir: Optional[Path | str] = None,
     effects_db_path: Optional[Path | str] = None,
@@ -5408,6 +5532,9 @@ def run_parity_check(
             accounts=resolved_accounts,
             as_of_month=resolved_month,
             price_fetcher=price_fetcher,
+            now_utc=now_utc,
+            holdings_preflight_factory=holdings_preflight_factory,
+            option_close_fetcher=option_close_fetcher,
             calendar=shared_calendar,
             data_dir=resolved_data,
             effects_db_path=resolved_effects,
@@ -5425,6 +5552,8 @@ def run_parity_check(
 
     result["mode"] = mode
     result["coverage"] = {
+        "foreign_fx_coverage_status": ((result["shadow"] or {}).get("fx_confirmation_coverage") or {}).get("status", "shadow_not_run"),
+        "foreign_fx_covered": bool(((result["shadow"] or {}).get("fx_confirmation_coverage") or {}).get("covered", False)),
         "l1": True,
         "shadow": result["shadow"] is not None,
         "l2": result["l2"] is not None,

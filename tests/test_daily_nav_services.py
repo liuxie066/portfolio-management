@@ -470,6 +470,11 @@ def test_account_nav_recorder_preserves_structured_cash_flow_refusal():
     assert result["failure"] == {
         "code": "CASH_FLOW_DATASET_BLOCKED",
         "blockers": [blocker.as_dict()],
+        "exception_type": "CashFlowDatasetRefusal",
+        "first_error_category": "cash_flow_dataset_blocked",
+        "first_error_market": None,
+        "missing_price_count": 0,
+        "final_error_category": "cash_flow_dataset_blocked",
     }
     assert result["run_id"] == "daily-nav-job-blocked"
 

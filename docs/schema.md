@@ -18,6 +18,22 @@ account/broker. Its name is 富途在途资产, asset_type is other, currency is
 and quantity is the current RMB pending value, not a cumulative cash flow.
 No new table or select option is needed. See [valuation rules](valuation.md#futu-pending-assets).
 
+Holdings, holding snapshots, and Futu position synchronization retain the
+original exact `avg_cost` throughout persistence, digests, and reconciliation.
+Feishu writes require a per-value lossless float-wire round trip; fresh
+readback verifies exact values and fails closed on server-side truncation.
+This does not establish the live Feishu server's precision limit.
+
+SQLite schema v2 (`0002_lossless_source_timestamps`) adds nullable raw JSON
+source timestamps beside the readable audit text: Holdings retains both
+`legacy_created_at_raw_json` and `legacy_updated_at_raw_json`; Cash Flow and
+NAV History retain `source_updated_at_raw_json`. JSON numbers preserve their
+integer/float type and milliseconds; source strings remain strings. Existing
+v1 rows retain their previous readable values when raw JSON is absent. Native
+holding writes refresh both representations together. V1 databases remain
+readable and writable without implicit migration; explicit migration advances
+the schema metadata atomically without changing business rows or `write_seq`.
+
 <!-- BEGIN GENERATED FEISHU CONTRACTS -->
 ## Generated Field Contracts
 

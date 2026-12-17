@@ -21,10 +21,16 @@ class DailyAccountNavService:
         read_service: Any,
         holdings_preflight: Any = None,
         valuation_evidence_store: Any = None,
+        calendar: Any = None,
+        option_close_now_utc: Any = None,
+        option_close_fetcher: Any = None,
     ):
         self.account = account
         self.storage = storage
         self.portfolio = portfolio
+        self.option_close_now_utc = option_close_now_utc
+        self.option_close_fetcher = option_close_fetcher
+        self.calendar = calendar
         self.read_service = read_service
         self.holdings_preflight = holdings_preflight
         self.valuation_evidence_store = valuation_evidence_store
@@ -44,6 +50,9 @@ class DailyAccountNavService:
         nav_write_context: Optional[NavWriteContext] = None,
         run_quote_pool: Any = None,
         valuation_ref: Optional[str] = None,
+        calendar: Any = None,
+        option_close_now_utc: Any = None,
+        option_close_fetcher: Any = None,
     ) -> Dict[str, Any]:
         resolved_date = _coerce_date(nav_date) if nav_date is not None else bj_today()
         resolved_context = nav_write_context or NavWriteContext(
@@ -60,6 +69,9 @@ class DailyAccountNavService:
             read_service=self.read_service,
             holdings_preflight=self.holdings_preflight,
             valuation_evidence_store=self.valuation_evidence_store,
+            calendar=calendar if calendar is not None else self.calendar,
+            option_close_now_utc=option_close_now_utc if option_close_now_utc is not None else self.option_close_now_utc,
+            option_close_fetcher=option_close_fetcher if option_close_fetcher is not None else self.option_close_fetcher,
         ).record(
             nav_date=nav_date,
             price_timeout=price_timeout,
