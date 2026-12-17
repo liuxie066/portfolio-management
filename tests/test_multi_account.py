@@ -3,6 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import skill_api
+from src.feishu_storage import FeishuStorage
 
 
 class FakeClient:
@@ -17,11 +18,11 @@ class FakeClient:
         return list(self.records.get(table) or [])
 
 
-class FakeStorage:
+class FakeStorage(FeishuStorage):
     def __init__(self):
-        self.client = FakeClient()
+        super().__init__(client=FakeClient())
 
-    def get_holdings(self, account=None, include_empty=False):
+    def get_holdings(self, account=None, include_empty=False, **_kwargs):
         assert account is None
         assert include_empty is True
         return [

@@ -1,6 +1,6 @@
 """Compatibility facade for Feishu holdings operations."""
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from ..domain.holding_mutations import (
     HoldingPatch,
@@ -95,6 +95,9 @@ class HoldingsMixin:
             account=account, record_id=record_id, deadline=deadline,
             **({"require_complete": True} if require_complete else {}),
         )
+
+    def convert_raw_holdings(self, records: Sequence[RawHoldingRecord]) -> List[Holding]:
+        return self.holdings.convert_raw_holdings(records)
 
     def _convert_raw_holdings(self, records: List[RawHoldingRecord]) -> List[Holding]:
         return self.holdings._convert_raw_holdings(records)

@@ -5,7 +5,8 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import json
-from typing import Any
+from pathlib import Path
+from typing import Any, Optional
 
 from src.domain.cash_flow_contracts import (
     CASH_FLOW_DATASET_CONTRACT_VERSION,
@@ -24,8 +25,16 @@ from src.domain.cash_flow_contracts import (
 class CashFlowSummaryService:
     """Own the only storage-backed builder for run-scoped cash-flow facts."""
 
-    def __init__(self, storage: Any):
+    def __init__(
+        self,
+        storage: Any,
+        *,
+        operation_state_store: Any = None,
+        data_dir: Optional[str | Path] = None,
+    ):
         self.storage = storage
+        self.operation_state_store = operation_state_store
+        self.data_dir = Path(data_dir).expanduser().resolve() if data_dir is not None else None
 
     @staticmethod
     def to_decimal(value: Any) -> Decimal:
@@ -58,6 +67,7 @@ class CashFlowSummaryService:
         start_year: int,
         cash_flow_effect_service: Any = None,
         operation_state_store: Any = None,
+        data_dir: Optional[str | Path] = None,
     ) -> CashFlowDatasetSnapshot:
         """Build one fresh, frozen source/evidence set for a target NAV run."""
 
@@ -111,7 +121,21 @@ class CashFlowSummaryService:
             )
             from src.app.operation_state_store import OperationStateStore
 
-            operation_store = operation_state_store or OperationStateStore()
+            resolved_store = operation_state_store or self.operation_state_store
+            if resolved_store is not None:
+                operation_store = resolved_store
+            else:
+                resolved_dir = (
+                    Path(data_dir).expanduser().resolve()
+                    if data_dir is not None
+                    else self.data_dir
+                )
+                if resolved_dir is not None:
+                    operation_store = OperationStateStore(
+                        resolved_dir / "pm_operation_state.sqlite3"
+                    )
+                else:
+                    operation_store = OperationStateStore()
             operation_store.import_default_legacy_fx_confirmations()
             for facts in foreign_in_window:
                 row = {
@@ -349,6 +373,8 @@ class CashFlowSummaryService:
             nav_date=nav_date,
             run_id=f"nonofficial:{purpose}:{account}:{nav_date.isoformat()}",
             start_year=start_year,
+            operation_state_store=self.operation_state_store,
+            data_dir=self.data_dir,
         )
 
     @staticmethod

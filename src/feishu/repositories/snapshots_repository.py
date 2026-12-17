@@ -89,6 +89,32 @@ class SnapshotsRepository:
         )
         return rows
 
+    def list_holding_snapshots_raw_since(
+        self,
+        *,
+        account: str,
+        start_as_of: str,
+    ) -> List[Dict[str, Any]]:
+        """Read raw holding snapshots for one account on or after start_as_of."""
+
+        escaped_account = self._escape_filter_value(account)
+        escaped_start = self._escape_filter_value(start_as_of)
+        records = self.client.list_records(
+            "holdings_snapshot",
+            filter_str=(
+                f'CurrentValue.[account] = "{escaped_account}" && '
+                f'CurrentValue.[as_of] >= "{escaped_start}"'
+            ),
+            field_names=self.PROJECTION_FIELDS,
+        )
+        return [
+            {
+                "record_id": record["record_id"],
+                **self._from_feishu_fields(record["fields"], "holdings_snapshot"),
+            }
+            for record in records
+        ]
+
     @staticmethod
     def _changed_fields(
         current: HoldingSnapshot,

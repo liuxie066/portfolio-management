@@ -21,7 +21,7 @@ class SnapshotsMixin:
         self,
         snapshots: List[HoldingSnapshot],
         dry_run: bool = False,
-    ) -> Dict[str, any]:
+    ) -> Dict[str, Any]:
         return self.snapshots.batch_upsert_holding_snapshots(
             snapshots,
             dry_run=dry_run,
@@ -36,6 +36,17 @@ class SnapshotsMixin:
         return self.snapshots.list_holding_snapshots_fresh(
             account=account,
             as_of=as_of,
+        )
+
+    def list_holding_snapshots_raw_since(
+        self,
+        *,
+        account: str,
+        start_as_of: str,
+    ) -> List[Dict[str, Any]]:
+        return self.snapshots.list_holding_snapshots_raw_since(
+            account=account,
+            start_as_of=start_as_of,
         )
 
     def apply_holding_snapshot_actions(

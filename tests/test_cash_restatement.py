@@ -59,7 +59,10 @@ def test_cash_restatement_cas_resume_and_rollback(tmp_path, monkeypatch):
         live["row"] = FreshNavRow(current.nav.model_copy(update=values), states)
 
     repo._patch_nav_fields = Mock(side_effect=write)
-    context.storage = SimpleNamespace(nav_history=repo)
+    context.storage = SimpleNamespace(
+        nav_history=repo,
+        patch_nav_cash_restatement=repo.patch_nav_cash_restatement,
+    )
     target = {"record_id": "r1", "date": "2026-09-11",
               "before": repair.states(before_row), "after": repair.states(adjusted)}
     plan = {"targets": [target], "before_series": repair.series([before_row])}

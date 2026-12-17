@@ -41,27 +41,63 @@ class CashFlowEffectReceiptService:
         client_factory: Callable[..., Any] = FeishuClient,
     ):
         self.store = store
+        try:
+            notifications_enabled = config.feishu_notifications_enabled()
+        except ValueError:
+            notifications_enabled = False
         self.app_id = (
             app_id
             if app_id is not None
-            else config.get("feishu.agent.app_id")
+            else (config.get("feishu.agent.app_id") if notifications_enabled else None)
         )
         self.app_secret = (
             app_secret
             if app_secret is not None
-            else config.get("feishu.agent.app_secret")
+            else (config.get("feishu.agent.app_secret") if notifications_enabled else None)
         )
         self.open_id = (
             open_id
             if open_id is not None
-            else config.get("feishu.agent.open_id")
+            else (config.get("feishu.agent.open_id") if notifications_enabled else None)
         )
         self.client_factory = client_factory
 
     def dispatch_pending(self, *, limit: int = 100) -> Dict[str, Any]:
+        config_error: Optional[str] = None
+        try:
+            notifications_enabled = config.feishu_notifications_enabled()
+        except ValueError as exc:
+            config_error = str(exc)
+            notifications_enabled = False
         db_path = self.store.db_path.resolve()
         with process_lock(f"cash-flow-effect-receipts:{db_path}", data_dir=db_path.parent):
             interrupted = self.store.recover_interrupted_receipt_sends()
+            if config_error is not None:
+                return {
+                    "success": False,
+                    "status": "failed",
+                    "error": config_error,
+                    "attempted": 0,
+                    "sent": 0,
+                    "failed": 0,
+                    "invalid": 0,
+                    "unknown": len(interrupted),
+                    "interrupted_receipt_keys": interrupted,
+                    "results": [],
+                }
+            if not notifications_enabled:
+                return {
+                    "success": not interrupted,
+                    "status": "skipped",
+                    "reason": "notifications_disabled",
+                    "attempted": 0,
+                    "sent": 0,
+                    "failed": 0,
+                    "invalid": 0,
+                    "unknown": len(interrupted),
+                    "interrupted_receipt_keys": interrupted,
+                    "results": [],
+                }
             rows = self.store.list_pending_receipts(limit=limit)
             sent = failed = invalid = unknown = 0
             results: list[Dict[str, Any]] = []
@@ -155,7 +191,7 @@ class CashFlowEffectReceiptService:
                 ("feishu.agent.app_secret", self.app_secret),
                 ("feishu.agent.open_id", self.open_id),
             )
-            if not str(value or "").strip()
+            if not config.is_non_blank_str(value)
         ]
         if missing:
             return {

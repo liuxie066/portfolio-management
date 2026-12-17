@@ -42,15 +42,12 @@ def series(rows):
 
 def snapshots(context, start):
     storage = context.storage
-    records = storage.client.list_records(
-        "holdings_snapshot",
-        filter_str=(f'CurrentValue.[account] = "{context.account}" && '
-                    f'CurrentValue.[as_of] >= "{start}"'),
-        field_names=storage.snapshots.PROJECTION_FIELDS,
-    )
-    return [{"record_id": r["record_id"],
-             **storage._from_feishu_fields(r["fields"], "holdings_snapshot")}
-            for r in records]
+    reader = getattr(storage, "list_holding_snapshots_raw_since", None)
+    if not callable(reader):
+        raise AttributeError(
+            "cash restatement requires storage.list_holding_snapshots_raw_since"
+        )
+    return list(reader(account=context.account, start_as_of=start))
 
 
 def snapshot_hash(rows):
@@ -183,7 +180,12 @@ def execute(context, plan, journal, *, rollback=False):
             continue
         _append_journal(journal, {"event": "write_intent", "account": context.account,
                                  "date": row["date"], "rollback": rollback})
-        context.storage.nav_history.patch_nav_cash_restatement(
+        patcher = getattr(context.storage, "patch_nav_cash_restatement", None)
+        if not callable(patcher):
+            raise AttributeError(
+                "cash restatement requires storage.patch_nav_cash_restatement protocol support"
+            )
+        patcher(
             account=context.account, record_id=row["record_id"], expected=before, target=after,
         )
         current = verify_series(context, plan, allow_mixed=True)

@@ -17,6 +17,11 @@ SKILL_DIR = Path(__file__).parent.resolve()
 sys.path.insert(0, str(SKILL_DIR))
 
 from src.feishu_storage import FeishuStorage, FeishuClient
+from src.storage import (
+    SUPPORTED_STORAGE_BACKENDS,
+    UnsupportedStorageOperationError,
+    create_storage,
+)
 from src.portfolio import PortfolioManager
 from src.price_fetcher import PriceFetcher
 from src.models import AssetType, AssetClass, Industry, Holding
@@ -93,7 +98,12 @@ class PortfolioSkill:
             price_fetcher: 价格获取器实例（可选）
         """
         self.account = account
-        self.storage = storage or FeishuStorage(feishu_client)
+        if storage is not None:
+            self.storage = storage
+        elif feishu_client is not None:
+            self.storage = create_storage(backend="feishu", feishu_client=feishu_client)
+        else:
+            self.storage = create_storage()
         self.portfolio = portfolio or PortfolioManager(self.storage)
         self.price_fetcher = price_fetcher or PriceFetcher(storage=self.storage)
         self._audit_service = AuditService(
@@ -593,6 +603,8 @@ def init_db(
     account: str = DEFAULT_ACCOUNT,
     initial_cash: float = 0,
     broker: Optional[str] = None,
+    *,
+    storage: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     初始化投资组合数据库（飞书多维表）
@@ -613,11 +625,29 @@ def init_db(
         init_db(initial_cash=100000, broker="手工")
     """
     try:
-        storage = FeishuStorage()
+        if storage is None:
+            storage = create_storage()
+        raw_backend = getattr(storage, "backend_name", None)
+        backend_name = (
+            str(raw_backend).strip().lower()
+            if isinstance(raw_backend, str)
+            else ""
+        )
+        if backend_name not in SUPPORTED_STORAGE_BACKENDS:
+            raise ValueError(f"unsupported storage backend for init_db: {raw_backend!r}")
 
-        # 检查飞书配置
-        if not storage.client.app_token:
-            raise ValueError("未配置 FEISHU_APP_TOKEN，无法连接飞书多维表")
+        if backend_name == "feishu":
+            # 检查飞书配置
+            client = getattr(storage, "client", None)
+            if not getattr(client, "app_token", None):
+                raise ValueError("未配置 FEISHU_APP_TOKEN，无法连接飞书多维表")
+        elif backend_name == "sqlite":
+            initializer = getattr(storage, "initialize", None)
+            if not callable(initializer):
+                raise UnsupportedStorageOperationError(
+                    "sqlite storage requires a callable initialize() method for init_db"
+                )
+            initializer()
 
         # 创建初始现金持仓（如果需要）
         if initial_cash > 0:
@@ -654,13 +684,14 @@ def init_db(
         holdings = storage.get_holdings(account=account)
         nav_history = storage.get_nav_history(account, days=1)
 
+        init_label = "已初始化飞书多维表" if backend_name == "feishu" else f"已初始化 {backend_name} 存储"
         return {
             "success": True,
             "account": account,
             "initial_cash": initial_cash,
             "current_holdings": len(holdings),
             "nav_records": len(nav_history),
-            "message": "已初始化飞书多维表\n" +
+            "message": f"{init_label}\n" +
                       f"  - 持仓记录: {len(holdings)} 条\n" +
                       f"  - 净值记录: {len(nav_history)} 条\n" +
                       (f"  - 初始现金: ¥{initial_cash:,.2f}" if initial_cash > 0 else "")
@@ -678,23 +709,43 @@ def init_db(
 _skill_instances: dict = {}
 _skill_lock = __import__('threading').Lock()
 
+def _instance_backend(instance: PortfolioSkill) -> str:
+    raw = getattr(instance.storage, "backend_name", None)
+    return str(raw).strip().lower() if isinstance(raw, str) else ""
+
+
 def get_skill(account: str = None) -> PortfolioSkill:
     """获取指定账户的 Skill 实例（线程安全，按 account 缓存）。
 
-    同一 account 共享实例；不同 account 的实例共享同一 FeishuClient 以复用连接和缓存。
+    同一 account 共享实例；不同 account 的实例按当前活动后端复用共享存储或 FeishuClient。
+    若进程内配置切换了 storage.backend，绝不复用旧后端缓存实例或客户端。
     account=None 时使用 config 中的默认账户。
     """
     acct = account or DEFAULT_ACCOUNT
-    if acct not in _skill_instances:
-        with _skill_lock:
-            if acct not in _skill_instances:
-                # 首个实例正常创建；后续实例复用首个实例的 feishu_client
-                if _skill_instances:
-                    first = next(iter(_skill_instances.values()))
-                    _skill_instances[acct] = PortfolioSkill(account=acct, feishu_client=first.storage.client)
-                else:
-                    _skill_instances[acct] = PortfolioSkill(account=acct)
-    return _skill_instances[acct]
+    active_backend = config.get_storage_backend()
+    with _skill_lock:
+        stale_keys = [
+            key
+            for key, inst in _skill_instances.items()
+            if _instance_backend(inst) != active_backend
+        ]
+        for key in stale_keys:
+            _skill_instances.pop(key, None)
+
+        cached = _skill_instances.get(acct)
+        if cached is not None:
+            return cached
+
+        peer = next(iter(_skill_instances.values()), None)
+        if peer is not None:
+            if active_backend == "feishu" and getattr(peer.storage, "client", None) is not None:
+                created = PortfolioSkill(account=acct, feishu_client=peer.storage.client)
+            else:
+                created = PortfolioSkill(account=acct, storage=peer.storage)
+        else:
+            created = PortfolioSkill(account=acct)
+        _skill_instances[acct] = created
+        return created
 
 
 def deposit(amount: float, account: str = None, **kwargs) -> Dict:

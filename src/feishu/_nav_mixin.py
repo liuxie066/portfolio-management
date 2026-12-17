@@ -1,6 +1,6 @@
 """Compatibility facade for Feishu nav_history operations."""
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from ..models import NAVHistory
 from .repositories.nav_history_repository import NavHistoryRepository
@@ -95,6 +95,36 @@ class NavMixin:
 
     def get_total_shares(self, account: str) -> float:
         return self.nav_history.get_total_shares(account)
+
+    def read_nav_maintenance_rows(self, account: str) -> List[Dict[str, Any]]:
+        return self.nav_history.read_nav_maintenance_rows(account)
+
+    def patch_nav_maintenance_fields(
+        self,
+        record_id: str,
+        field_states: Mapping[str, Any],
+        dry_run: bool = False,
+    ):
+        return self.nav_history.patch_nav_maintenance_fields(
+            record_id,
+            field_states,
+            dry_run=dry_run,
+        )
+
+    def patch_nav_cash_restatement(
+        self,
+        *,
+        account: str,
+        record_id: str,
+        expected: Mapping[str, Any],
+        target: Mapping[str, Any],
+    ):
+        return self.nav_history.patch_nav_cash_restatement(
+            account=account,
+            record_id=record_id,
+            expected=expected,
+            target=target,
+        )
 
     def delete_nav_by_record_id(self, record_id: str) -> bool:
         return self.nav_history.delete_nav_by_record_id(record_id)

@@ -12,7 +12,16 @@ from .._json import canonical_json as _canonical_json
 
 
 
+_EXPIRED_SENDING_PREDICATE = (
+    "status = 'sending' AND (claimed_at <= ? OR claimed_at IS NULL)"
+)
+
+
 class NavReceiptMixin:
+    def _nav_receipt_lease_cutoff(self, now_dt: Optional[Any] = None) -> str:
+        current = now_dt if now_dt is not None else self.now_factory()
+        return (current - timedelta(minutes=_CLAIM_LEASE_MINUTES)).isoformat()
+
     def enqueue_nav_receipt(
         self,
         *,
@@ -52,7 +61,7 @@ class NavReceiptMixin:
     ) -> list[Dict[str, Any]]:
         now_dt = self.now_factory()
         now = now_dt.isoformat()
-        lease_cutoff = (now_dt - timedelta(minutes=_CLAIM_LEASE_MINUTES)).isoformat()
+        lease_cutoff = self._nav_receipt_lease_cutoff(now_dt)
         resolved_claim_id = claim_id or uuid4().hex
         query = """
             SELECT * FROM nav_receipt_outbox
@@ -79,11 +88,11 @@ class NavReceiptMixin:
             # Older versions used "sending" at claim time as well. Their rows
             # are ambiguous too and must not be retried automatically.
             conn.execute(
-                """
+                f"""
                 UPDATE nav_receipt_outbox
                 SET status = 'unknown', claim_id = NULL, claimed_at = NULL,
                     last_error = COALESCE(last_error, 'sending lease expired'), updated_at = ?
-                WHERE status = 'sending' AND (claimed_at <= ? OR claimed_at IS NULL)
+                WHERE {_EXPIRED_SENDING_PREDICATE}
                 """,
                 (now, lease_cutoff),
             )
@@ -155,10 +164,12 @@ class NavReceiptMixin:
     def nav_receipt_unknown_summary(
         self, *, limit: int, receipt_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        scope = "WHERE status = 'unknown'"
-        params = (receipt_key,) if receipt_key else ()
+        lease_cutoff = self._nav_receipt_lease_cutoff()
+        scope = f"WHERE (status = 'unknown' OR ({_EXPIRED_SENDING_PREDICATE}))"
+        params: list[Any] = [lease_cutoff]
         if receipt_key:
             scope += " AND receipt_key = ?"
+            params.append(receipt_key)
         with self._connect() as conn:
             count = conn.execute(
                 f"SELECT count(*) FROM nav_receipt_outbox {scope}", params

@@ -2090,7 +2090,7 @@ def test_pm_cash_flow_duplicates_is_fresh_read_only_audit():
 
     calls = []
 
-    class FakeCashFlowRepository:
+    class FakeStorage:
         def audit_cash_flow_duplicates(self, *, account=None):
             calls.append(("audit", account))
             return {
@@ -2100,10 +2100,6 @@ def test_pm_cash_flow_duplicates_is_fresh_read_only_audit():
                 "duplicate_group_count": 1,
                 "duplicate_groups": [{"record_ids": ["cf_1", "cf_2"]}],
             }
-
-    class FakeStorage:
-        def __init__(self):
-            self.cash_flow = FakeCashFlowRepository()
 
     old_storage = storage_module.FeishuStorage
     stdout = io.StringIO()

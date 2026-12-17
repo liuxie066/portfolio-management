@@ -4,6 +4,7 @@
 优先级：环境变量 > config.yaml > 默认值
 """
 import logging
+import ipaddress
 import json
 import os
 import hashlib
@@ -38,11 +39,17 @@ _FALSE_VALUES = {"0", "false", "no", "n", "off"}
 ENV_MAP = {
     "account": "PORTFOLIO_ACCOUNT",
     "data.dir": "PM_DATA_DIR",
+    "storage.backend": "PM_STORAGE_BACKEND",
+    "storage.sqlite.path": "PM_SQLITE_DB_PATH",
+    "notifications.feishu.enabled": "PM_FEISHU_NOTIFICATIONS_ENABLED",
     "cash_flow.effects.cutover_date": "PM_CASH_FLOW_EFFECTS_CUTOVER_DATE",
     "cash_flow.effects.db_path": "PM_CASH_FLOW_EFFECTS_DB_PATH",
     "service.host": "PORTFOLIO_SERVICE_HOST",
     "service.port": "PORTFOLIO_SERVICE_PORT",
     "service.url": "PORTFOLIO_SERVICE_URL",
+    "service.lynx_api.enabled": "PM_LYNX_API_ENABLED",
+    "service.lynx_api.bind_host": "PM_LYNX_API_BIND_HOST",
+    "service.lynx_api.bind_port": "PM_LYNX_API_BIND_PORT",
     "quality.read_token": "PM_QUALITY_READ_TOKEN",
     "quality.instance_id": "PM_QUALITY_INSTANCE_ID",
     "quality.accounts": "PM_QUALITY_ACCOUNTS",
@@ -144,11 +151,17 @@ _CANONICAL_FOR_ALIAS = {
 OPERATOR_CONFIG_KEYS = (
     "account",
     "data.dir",
+    "storage.backend",
+    "storage.sqlite.path",
+    "notifications.feishu.enabled",
     "cash_flow.effects.cutover_date",
     "cash_flow.effects.db_path",
     "service.host",
     "service.port",
     "service.url",
+    "service.lynx_api.enabled",
+    "service.lynx_api.bind_host",
+    "service.lynx_api.bind_port",
     "quality.read_token",
     "quality.instance_id",
     "quality.accounts",
@@ -196,6 +209,10 @@ REQUIRED_LISTENER_KEYS = (
     "feishu.listener.app_secret",
 )
 
+_STRICT_FEISHU_CREDENTIAL_KEYS = frozenset(
+    (*REQUIRED_AGENT_MESSAGE_KEYS, *REQUIRED_LISTENER_KEYS)
+)
+
 SECRET_KEYS = {
     "feishu.agent.app_id",
     "feishu.agent.app_secret",
@@ -241,9 +258,13 @@ NON_DISCLOSABLE_KEYS = {
 OPERATOR_DEFAULTS: Dict[str, Any] = {
     "account": "default",
     "data.dir": str(_PROJECT_ROOT / ".data"),
+    "storage.backend": "feishu",
+    "storage.sqlite.path": "",
+    "notifications.feishu.enabled": True,
     "service.host": "127.0.0.1",
     "service.port": 8765,
     "service.url": "",
+    "service.lynx_api.enabled": False,
     "quality.instance_id": "portfolio-management-local",
     "quality.accounts": [],
     "quality.onboarded": False,
@@ -679,9 +700,39 @@ def inspect_config(*, keys: Optional[Iterable[str]] = None, redact: bool = True)
     values: Dict[str, Dict[str, Any]] = {}
     issues: list[Dict[str, Any]] = []
     warnings: list[Dict[str, Any]] = []
+
+    try:
+        effective_backend = get_storage_backend()
+        backend_error: Optional[str] = None
+    except ValueError as exc:
+        effective_backend = "feishu"
+        backend_error = str(exc)
+
     for key in selected_keys:
+        if key == "storage.backend" and backend_error is not None:
+            issues.append(
+                {
+                    "key": "storage.backend",
+                    "error": backend_error,
+                    "env": ENV_MAP.get("storage.backend"),
+                }
+            )
+            values[key] = {
+                "value": None,
+                "source": "error",
+                "env": ENV_MAP.get(key),
+                "env_fallbacks": list(ENV_FALLBACKS.get(key, ())),
+                "set": False,
+                "error": backend_error,
+            }
+            continue
+        effective_default = (
+            effective_backend == "feishu"
+            if key == "notifications.feishu.enabled"
+            else OPERATOR_DEFAULTS.get(key)
+        )
         try:
-            value, source = get_with_source(key, OPERATOR_DEFAULTS.get(key))
+            value, source = get_with_source(key, effective_default)
         except FeishuCredentialConfigError as exc:
             issues.append(exc.as_issue())
             values[key] = {
@@ -693,6 +744,28 @@ def inspect_config(*, keys: Optional[Iterable[str]] = None, redact: bool = True)
                 "error": exc.code,
             }
             continue
+        if key == "notifications.feishu.enabled":
+            try:
+                value = feishu_notifications_enabled(backend=effective_backend)
+            except ValueError as exc:
+                issues.append(
+                    {
+                        "key": "notifications.feishu.enabled",
+                        "error": str(exc),
+                        "env": ENV_MAP.get("notifications.feishu.enabled"),
+                    }
+                )
+                values[key] = {
+                    "value": None,
+                    "source": "error",
+                    "env": ENV_MAP.get(key),
+                    "env_fallbacks": list(ENV_FALLBACKS.get(key, ())),
+                    "set": False,
+                    "error": str(exc),
+                }
+                continue
+        elif key == "storage.backend":
+            value = effective_backend
         warnings.extend(_source_warnings(key, source))
         must_redact = redact or key in NON_DISCLOSABLE_KEYS
         displayed = (
@@ -719,15 +792,105 @@ def inspect_config(*, keys: Optional[Iterable[str]] = None, redact: bool = True)
     }
 
 
+_ALLOWED_LYNX_IPV4_NETWORKS = (
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("100.64.0.0/10"),
+)
+_ALLOWED_LYNX_IPV6_NETWORKS = (
+    ipaddress.IPv6Network("::1/128"),
+    ipaddress.IPv6Network("fc00::/7"),
+)
+
+
+def is_non_blank_str(value: Any) -> bool:
+    """Return True only when value is a string with non-whitespace characters."""
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _has_non_blank_value(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    return bool(str(value).strip())
+
+
+def _is_allowed_lynx_bind_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    if isinstance(ip, ipaddress.IPv4Address):
+        return any(ip in network for network in _ALLOWED_LYNX_IPV4_NETWORKS)
+    return any(ip in network for network in _ALLOWED_LYNX_IPV6_NETWORKS)
+
+
+def _parse_strict_port(raw: Any) -> Optional[int]:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        port = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text or not text.isascii() or not text.isdigit():
+            return None
+        try:
+            port = int(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    return port if 1 <= port <= 65535 else None
+
+
+def _safe_repr(value: Any, *, max_len: int = 80) -> str:
+    try:
+        rendered = repr(value)
+    except ValueError:
+        return "<unrepresentable value>"
+    if len(rendered) > max_len:
+        return f"{rendered[:max_len]}..."
+    return rendered
+
+
 def validate_deploy_config(
     *,
     require_futu: bool = False,
     require_quality: bool = False,
     require_secure_feishu: bool = False,
 ) -> Dict[str, Any]:
-    """Validate configuration needed by scheduled daily NAV jobs."""
+    """Validate configuration by storage backend, notifications, listener, and optional features."""
     issues = []
     warnings = []
+
+    try:
+        storage_backend = get_storage_backend()
+    except ValueError as exc:
+        issues.append(
+            {
+                "key": "storage.backend",
+                "error": str(exc),
+                "env": ENV_MAP.get("storage.backend"),
+            }
+        )
+        storage_backend = "feishu"
+
+    _, notifications_explicit = _notifications_explicitly_configured()
+    notifications_valid = True
+    try:
+        notifications_enabled = feishu_notifications_enabled(backend=storage_backend)
+    except ValueError as exc:
+        issues.append(
+            {
+                "key": "notifications.feishu.enabled",
+                "error": str(exc),
+                "env": ENV_MAP.get("notifications.feishu.enabled"),
+            }
+        )
+        notifications_enabled = False
+        notifications_valid = False
+    feishu_storage_active = storage_backend == "feishu"
 
     try:
         environment_secure_mode = secure_feishu_credentials_required()
@@ -752,16 +915,62 @@ def validate_deploy_config(
         warnings.extend(_source_warnings(key, source))
         return value
 
-    for key in REQUIRED_DAILY_JOB_KEYS:
+    def require_key(
+        key: str,
+        *,
+        error: str = "missing required value",
+        strict_str: bool = False,
+    ) -> None:
+        if key not in required_keys:
+            required_keys.append(key)
         value = resolved(key)
-        if value in (None, ""):
-            if not any(item.get("key") == key for item in issues):
-                issues.append({"key": key, "error": "missing required value", "env": ENV_MAP.get(key)})
+        valid = is_non_blank_str(value) if strict_str else _has_non_blank_value(value)
+        if not valid and not any(
+            item.get("key") == key for item in issues
+        ):
+            issues.append(
+                {
+                    "key": key,
+                    "error": error,
+                    "env": ENV_MAP.get(key),
+                }
+            )
+
+    required_keys: list[str] = []
+    if feishu_storage_active:
+        for key in REQUIRED_DAILY_JOB_KEYS:
+            require_key(key, strict_str=key in _STRICT_FEISHU_CREDENTIAL_KEYS)
+        if notifications_explicit and notifications_enabled:
+            for key in REQUIRED_AGENT_MESSAGE_KEYS:
+                require_key(key, strict_str=True)
+    else:
+        raw_sqlite_path = get("storage.sqlite.path")
+        if raw_sqlite_path not in (None, ""):
+            path_text = str(raw_sqlite_path).strip()
+            if not path_text or "\x00" in path_text:
+                issues.append(
+                    {
+                        "key": "storage.sqlite.path",
+                        "error": "invalid SQLite database path",
+                        "env": ENV_MAP.get("storage.sqlite.path"),
+                    }
+                )
+        if notifications_enabled:
+            for key in REQUIRED_AGENT_MESSAGE_KEYS:
+                require_key(key, strict_str=True)
 
     if require_secure_feishu:
-        for key in (*REQUIRED_AGENT_MESSAGE_KEYS, *REQUIRED_LISTENER_KEYS):
+        secure_required: list[str] = []
+        if feishu_storage_active:
+            secure_required.extend(("feishu.agent.app_id", "feishu.agent.app_secret"))
+            if notifications_enabled:
+                secure_required.append("feishu.agent.open_id")
+            secure_required.extend(REQUIRED_LISTENER_KEYS)
+        elif notifications_enabled:
+            secure_required.extend(REQUIRED_AGENT_MESSAGE_KEYS)
+        for key in secure_required:
             value = resolved(key)
-            if value in (None, "") and not any(
+            if not is_non_blank_str(value) and not any(
                 item.get("key") == key for item in issues
             ):
                 issues.append(
@@ -772,28 +981,95 @@ def validate_deploy_config(
                     }
                 )
 
-    app_token = resolved("feishu.app_token")
-    for key in (
-        "feishu.tables.holdings",
-        "feishu.tables.nav_history",
-        "feishu.tables.cash_flow",
-        "feishu.tables.holdings_snapshot",
-    ):
-        value = resolved(key)
-        if not value:
-            continue
-        try:
-            parse_table_ref(
-                value,
-                default_app_token=app_token,
-                table_name=key.removeprefix("feishu.tables."),
+    if feishu_storage_active:
+        app_token = resolved("feishu.app_token")
+        for key in (
+            "feishu.tables.holdings",
+            "feishu.tables.nav_history",
+            "feishu.tables.cash_flow",
+            "feishu.tables.holdings_snapshot",
+        ):
+            value = resolved(key)
+            if not _has_non_blank_value(value):
+                continue
+            try:
+                parse_table_ref(
+                    value,
+                    default_app_token=app_token,
+                    table_name=key.removeprefix("feishu.tables."),
+                )
+            except ValueError as exc:
+                issues.append({
+                    "key": key,
+                    "error": str(exc),
+                    "env": ENV_MAP.get(key),
+                })
+
+    if get_bool("service.lynx_api.enabled", False):
+        raw_bind_host = get("service.lynx_api.bind_host")
+        host_text = str(raw_bind_host).strip() if raw_bind_host is not None else ""
+        if not host_text:
+            issues.append(
+                {
+                    "key": "service.lynx_api.bind_host",
+                    "error": "missing required private bind_host when service.lynx_api.enabled is true",
+                    "env": ENV_MAP.get("service.lynx_api.bind_host"),
+                }
             )
-        except ValueError as exc:
-            issues.append({
-                "key": key,
-                "error": str(exc),
-                "env": ENV_MAP.get(key),
-            })
+        else:
+            try:
+                parsed_ip = ipaddress.ip_address(host_text)
+            except ValueError:
+                issues.append(
+                    {
+                        "key": "service.lynx_api.bind_host",
+                        "error": f"service.lynx_api.bind_host must be a valid private or loopback IP address: {host_text!r}",
+                        "env": ENV_MAP.get("service.lynx_api.bind_host"),
+                    }
+                )
+            else:
+                if not _is_allowed_lynx_bind_ip(parsed_ip):
+                    issues.append(
+                        {
+                            "key": "service.lynx_api.bind_host",
+                            "error": f"service.lynx_api.bind_host must be a non-wildcard private, Tailscale, or loopback IP: {host_text!r}",
+                            "env": ENV_MAP.get("service.lynx_api.bind_host"),
+                        }
+                    )
+
+        raw_bind_port = get("service.lynx_api.bind_port")
+        if raw_bind_port not in (None, ""):
+            if _parse_strict_port(raw_bind_port) is None:
+                issues.append(
+                    {
+                        "key": "service.lynx_api.bind_port",
+                        "error": f"service.lynx_api.bind_port must be an integer between 1 and 65535: {_safe_repr(raw_bind_port)}",
+                        "env": ENV_MAP.get("service.lynx_api.bind_port"),
+                    }
+                )
+
+        allowed_cidrs = get("service.lynx_api.allowed_cidrs")
+        if allowed_cidrs is not None:
+            if not isinstance(allowed_cidrs, list) or not allowed_cidrs:
+                issues.append(
+                    {
+                        "key": "service.lynx_api.allowed_cidrs",
+                        "error": "service.lynx_api.allowed_cidrs must be a non-empty list of CIDR strings",
+                        "env": None,
+                    }
+                )
+            else:
+                for raw_cidr in allowed_cidrs:
+                    try:
+                        ipaddress.ip_network(str(raw_cidr).strip(), strict=False)
+                    except ValueError:
+                        issues.append(
+                            {
+                                "key": "service.lynx_api.allowed_cidrs",
+                                "error": f"invalid CIDR entry: {raw_cidr!r}",
+                                "env": None,
+                            }
+                        )
 
     if require_futu:
         profiles = get("futu.profiles")
@@ -813,11 +1089,12 @@ def validate_deploy_config(
                         "error": str(exc),
                         "env": None,
                     })
-        for key in REQUIRED_AGENT_MESSAGE_KEYS:
-            if not resolved(key) and not any(
-                item.get("key") == key for item in issues
-            ):
-                issues.append({"key": key, "error": "missing Futu sync receipt config", "env": ENV_MAP.get(key)})
+        if notifications_enabled:
+            for key in REQUIRED_AGENT_MESSAGE_KEYS:
+                if not is_non_blank_str(resolved(key)) and not any(
+                    item.get("key") == key for item in issues
+                ):
+                    issues.append({"key": key, "error": "missing Futu sync receipt config", "env": ENV_MAP.get(key)})
         try:
             __import__("futu")
         except Exception:
@@ -847,7 +1124,7 @@ def validate_deploy_config(
             )
 
     if require_quality:
-        if not resolved("quality.read_token"):
+        if not is_non_blank_str(resolved("quality.read_token")):
             issues.append({
                 "key": "quality.read_token",
                 "error": "missing quality read token",
@@ -865,9 +1142,11 @@ def validate_deploy_config(
         "config_file": str(get_config_file()),
         "config_format": get_config_file().suffix.lower().lstrip(".") or "yaml",
         "config_file_exists": get_config_file().exists(),
+        "storage_backend": storage_backend,
+        "notifications_feishu_enabled": notifications_enabled if notifications_valid else None,
         "issues": issues,
         "warnings": warnings,
-        "required_keys": list(REQUIRED_DAILY_JOB_KEYS),
+        "required_keys": required_keys,
         "secure_feishu_required": bool(
             effective_secure_mode
         ),
@@ -1053,3 +1332,98 @@ def get_feishu_table_ref(table_name: str) -> tuple[str, str]:
     )
     assert app_token is not None
     return app_token, table_id
+
+
+def _raw_file_value(key: str) -> tuple[Any, bool]:
+    """Return the exact node stored in config.yaml without collapsing empty strings."""
+    node: Any = _load_config_file()
+    for part in key.split("."):
+        if isinstance(node, dict) and part in node:
+            node = node[part]
+        else:
+            return None, False
+    return node, True
+
+
+def normalize_storage_backend(raw: Any) -> str:
+    """Validate and normalize an explicit storage.backend value ('feishu' or 'sqlite')."""
+    if raw is None or isinstance(raw, bool):
+        raise ValueError(f"unsupported storage.backend: {raw!r}")
+    normalized = str(raw).strip().lower()
+    if normalized not in {"feishu", "sqlite"}:
+        raise ValueError(f"unsupported storage.backend: {raw!r}")
+    return normalized
+
+
+def get_storage_backend() -> str:
+    """Return the validated storage backend ('feishu' or 'sqlite').
+
+    Unset or empty-string env overrides fall back to config.yaml and then
+    default to ``'feishu'``. Whitespace-only overrides are rejected fail-closed
+    so they can never silently downgrade ``storage.backend: sqlite`` to Feishu.
+    """
+    env_raw = os.environ.get(ENV_MAP["storage.backend"])
+    if env_raw is not None and env_raw != "":
+        return normalize_storage_backend(env_raw)
+    file_raw, found = _raw_file_value("storage.backend")
+    if found and file_raw is not None and file_raw != "":
+        return normalize_storage_backend(file_raw)
+    return "feishu"
+
+
+def get_sqlite_db_path() -> Path:
+    """Return the configured SQLite primary database path without creating it."""
+    configured, _ = _resolve_with_source("storage.sqlite.path", None)
+    if configured not in (None, ""):
+        path = Path(str(configured)).expanduser()
+        if not path.is_absolute():
+            path = _PROJECT_ROOT / path
+        return path
+    configured_dir, _ = _resolve_with_source("data.dir", None)
+    data_dir = Path(str(configured_dir)).expanduser() if configured_dir else (_PROJECT_ROOT / ".data")
+    if not data_dir.is_absolute():
+        data_dir = _PROJECT_ROOT / data_dir
+    return data_dir / "portfolio.sqlite3"
+
+
+def _notifications_explicitly_configured() -> tuple[Any, bool]:
+    env_raw = os.environ.get(ENV_MAP["notifications.feishu.enabled"])
+    if env_raw is not None and env_raw != "":
+        return env_raw, True
+    file_raw, found = _raw_file_value("notifications.feishu.enabled")
+    if found and file_raw is not None and file_raw != "":
+        return file_raw, True
+    return None, False
+
+
+def parse_strict_bool(raw: Any, *, key: str = "notifications.feishu.enabled") -> bool:
+    """Parse an explicit boolean setting strictly; reject typos and unsupported types."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        normalized = raw.strip().lower()
+        if normalized in _TRUE_VALUES:
+            return True
+        if normalized in _FALSE_VALUES:
+            return False
+    raise ValueError(
+        f"invalid boolean value for {key}: {_safe_repr(raw)} "
+        "(expected true/false/1/0/yes/no/on/off)"
+    )
+
+
+def feishu_notifications_enabled(*, backend: Optional[str] = None) -> bool:
+    """Return whether Feishu message notifications are enabled.
+
+    Defaults to ``True`` under ``storage.backend='feishu'`` for backward
+    compatibility, and ``False`` under ``storage.backend='sqlite'`` unless
+    explicitly enabled via ``notifications.feishu.enabled``. Explicit invalid
+    values fail closed with ``ValueError`` instead of falling back to defaults.
+    """
+    active_backend = backend or get_storage_backend()
+    raw, explicit = _notifications_explicitly_configured()
+    if not explicit:
+        return active_backend == "feishu"
+    return parse_strict_bool(raw, key="notifications.feishu.enabled")

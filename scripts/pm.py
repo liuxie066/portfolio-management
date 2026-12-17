@@ -448,6 +448,9 @@ def cmd_holdings_events_status(args):
     from src.app.operation_state_store import OperationStateStore
     from src.configuration.feishu_credentials import FeishuCredentialConfigError
     from src.feishu.holdings_event_adapter import FeishuHoldingsEventAdapter
+    from src.storage import require_feishu_backend
+
+    require_feishu_backend("holdings event listener")
 
     target = None
     target_error = None
@@ -531,6 +534,9 @@ def cmd_holdings_events_status(args):
 
 
 def cmd_holdings_events_subscribe(args):
+    from src.storage import require_feishu_backend
+
+    require_feishu_backend("holdings event listener")
     if not bool(args.confirm):
         raise SystemExit("holdings events subscribe requires --confirm")
     from src.feishu.holdings_event_adapter import FeishuHoldingsEventAdapter
@@ -541,6 +547,9 @@ def cmd_holdings_events_subscribe(args):
 
 
 def cmd_holdings_changes(args):
+    from src.storage import require_feishu_backend
+
+    require_feishu_backend("holdings change monitor")
     from src.app.holding_change_monitor_service import HoldingChangeMonitorService
     from src.service.application import PortfolioService
 
@@ -574,6 +583,9 @@ def _holding_monitor_worker(storage, store, stop_event, *, target=None):
 
 
 def cmd_holdings_events_listen(args):
+    from src.storage import require_feishu_backend
+
+    require_feishu_backend("holdings event listener")
     if not bool(args.confirm):
         raise SystemExit("holdings events listen requires --confirm")
     from src.app.holding_event_inbox_service import HoldingEventInboxService
@@ -619,6 +631,9 @@ def _combined_event_targets():
 
 
 def cmd_events_status(args):
+    from src.storage import require_feishu_backend
+
+    require_feishu_backend("feishu bitable event listener")
     from src import config
     from src.app.cash_flow_event_service import CashFlowEventTarget
     from src.app.holdings_event_service import HoldingsEventTarget
@@ -716,6 +731,9 @@ def cmd_events_status(args):
 
 
 def cmd_events_subscribe(args):
+    from src.storage import require_feishu_backend
+
+    require_feishu_backend("feishu bitable event listener")
     if not bool(args.confirm):
         raise SystemExit("events subscribe requires --confirm")
     from src.feishu.bitable_event_adapter import FeishuBitableEventAdapter
@@ -727,6 +745,9 @@ def cmd_events_subscribe(args):
 
 
 def cmd_events_listen(args):
+    from src.storage import require_feishu_backend
+
+    require_feishu_backend("feishu bitable event listener")
     if not bool(args.confirm):
         raise SystemExit("events listen requires --confirm")
 
@@ -948,14 +969,14 @@ def cmd_cash_flow_reconcile(args):
         rate_date = None
 
     def direct():
-        from src.feishu_storage import FeishuStorage
         from src.app.cash_flow_effect_service import CashFlowEffectService
         from src.app.operation_state_store import OperationStateStore
+        from src.storage import create_storage
 
         operation_store = None
         if manual_evidence and bool(args.apply):
             operation_store = OperationStateStore()
-        storage = FeishuStorage()
+        storage = create_storage()
         result = storage.reconcile_cash_flows(
             account=getattr(args, "account", None),
             dry_run=not bool(args.apply),
@@ -1017,9 +1038,9 @@ def cmd_cash_flow_duplicates(args):
     """Fresh read-only expected-key duplicate audit."""
 
     def direct():
-        from src.feishu_storage import FeishuStorage
+        from src.storage import create_storage
 
-        return FeishuStorage().cash_flow.audit_cash_flow_duplicates(
+        return create_storage().audit_cash_flow_duplicates(
             account=getattr(args, "account", None),
         )
 
@@ -1048,11 +1069,11 @@ def _cash_flow_effect_components():
     from src import config
     from src.app.cash_flow_effect_service import CashFlowEffectService
     from src.app.cash_flow_effect_store import CashFlowEffectStore
-    from src.feishu_storage import FeishuStorage
+    from src.storage import create_storage
 
     store = CashFlowEffectStore()
     store.assert_cutover(config.get("cash_flow.effects.cutover_date"))
-    storage = FeishuStorage()
+    storage = create_storage()
     return storage, store, CashFlowEffectService(storage=storage, store=store)
 
 
@@ -1064,7 +1085,7 @@ def cmd_cash_flow_effects_init(args):
         from src import config
         from src.app.cash_flow_effect_service import CashFlowEffectService
         from src.app.cash_flow_effect_store import CashFlowEffectStore
-        from src.feishu_storage import FeishuStorage
+        from src.storage import create_storage
 
         path = CashFlowEffectStore.resolve_db_path()
         if path.exists():
@@ -1083,7 +1104,7 @@ def cmd_cash_flow_effects_init(args):
             raise RuntimeError(
                 "configured cash_flow.effects.cutover_date differs from init argument"
             )
-        storage = FeishuStorage()
+        storage = create_storage()
         flows = storage.get_cash_flows()
         holdings = storage.get_cash_holdings_fresh()
         store = CashFlowEffectStore.initialize(
@@ -1285,10 +1306,10 @@ def cmd_cash_flow_effects_audit_timestamp(args):
         raise SystemExit("--confirm/--backup are only valid with --apply")
 
     def direct():
-        from src.feishu_storage import FeishuStorage
         from src.maintenance.cash_flow_audit_timestamp import CashFlowAuditTimestampRecovery
+        from src.storage import create_storage
 
-        recovery = CashFlowAuditTimestampRecovery(storage=FeishuStorage())
+        recovery = CashFlowAuditTimestampRecovery(storage=create_storage())
         if args.apply:
             return recovery.apply(
                 account=args.account, plan=json.loads(Path(args.plan_file).read_text()),

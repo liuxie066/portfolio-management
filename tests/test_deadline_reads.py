@@ -310,7 +310,8 @@ def test_cached_holdings_need_no_network_but_expired_requests_do_not_load(clock,
 
 def test_account_discovery_passes_one_deadline_to_every_source(clock):
     client = Mock(list_records=Mock(return_value=[]))
-    storage = SimpleNamespace(get_holdings=Mock(return_value=[]), client=client)
+    storage = FeishuStorage(client=client)
+    storage.get_holdings = Mock(return_value=[])
     AccountService(storage=storage).list_accounts(deadline=110)
     storage.get_holdings.assert_called_once_with(account=None, include_empty=True, deadline=110)
     assert [call.args[0] for call in client.list_records.call_args_list] == ['transactions', 'cash_flow', 'nav_history']
@@ -319,15 +320,17 @@ def test_account_discovery_passes_one_deadline_to_every_source(clock):
 
 @pytest.mark.parametrize('source', ['holdings', 'transactions'])
 def test_account_discovery_timeout_stops_later_sources(clock, source):
-    storage = SimpleNamespace(get_holdings=Mock(return_value=[]), client=Mock())
+    client = Mock(list_records=Mock(return_value=[]))
+    storage = FeishuStorage(client=client)
+    storage.get_holdings = Mock(return_value=[])
     if source == 'holdings':
         storage.get_holdings.side_effect = TimeoutError('holdings stalled')
     else:
-        storage.client.list_records.side_effect = TimeoutError('transactions stalled')
+        client.list_records.side_effect = TimeoutError('transactions stalled')
     with pytest.raises(TimeoutError):
         AccountService(storage=storage).list_accounts(deadline=110)
     assert storage.get_holdings.call_count == 1
-    assert storage.client.list_records.call_count == (0 if source == 'holdings' else 1)
+    assert client.list_records.call_count == (0 if source == 'holdings' else 1)
 
 
 def test_deadline_discovery_does_not_retry_typeerror_without_budget(clock):
@@ -350,7 +353,7 @@ def test_one_account_failure_preserves_other_account_and_its_budget(clock):
     record = RawHoldingRecord(record_id=row['record_id'], raw_fields=row['fields'], fetched_at=datetime.now(timezone.utc))
     storage = SimpleNamespace(
         get_raw_holdings=Mock(side_effect=[[record], FeishuReadTimeout('holdings_read', 'early timeout')]),
-        _convert_raw_holdings=lambda records: [Holding(**r.raw_fields, record_id=r.record_id) for r in records],
+        convert_raw_holdings=lambda records: [Holding(**r.raw_fields, record_id=r.record_id) for r in records],
     )
     service = PortfolioService(storage=storage, portfolio=PortfolioManager(storage=storage, price_fetcher=Mock()))
     result = service.get_valuation_evidence(accounts=['first', 'second'], holdings_scope='non_futu')
@@ -367,7 +370,7 @@ def test_quote_budget_exhaustion_does_not_start_fx(clock, monkeypatch):
     record = RawHoldingRecord(record_id=row['record_id'], raw_fields=row['fields'], fetched_at=datetime.now(timezone.utc))
     storage = SimpleNamespace(
         get_raw_holdings=Mock(return_value=[record]),
-        _convert_raw_holdings=lambda records: [Holding(**r.raw_fields, record_id=r.record_id) for r in records],
+        convert_raw_holdings=lambda records: [Holding(**r.raw_fields, record_id=r.record_id) for r in records],
     )
     portfolio = PortfolioManager(storage=storage, price_fetcher=Mock())
 

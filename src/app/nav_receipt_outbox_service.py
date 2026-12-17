@@ -4,6 +4,8 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 from uuid import uuid4
 
+from src import config
+
 from .nav_history_receipt_service import NavHistoryReceiptService
 from .operation_state_store import OperationStateStore
 from .receipt_delivery import receipt_outcome
@@ -44,7 +46,7 @@ class NavReceiptOutboxService:
                 "message_id": row.get("message_id"),
                 "deduplicated": True,
             }
-        if row and row.get("status") == "unknown":
+        if (row and row.get("status") == "unknown") or result.get("unknown", 0) > 0:
             return {
                 "success": False,
                 "status": "unknown",
@@ -52,7 +54,7 @@ class NavReceiptOutboxService:
                 "channel": "feishu",
                 "bot": "刘看山",
                 "receipt_key": receipt_key,
-                "error": row.get("last_error") or "delivery could not be confirmed",
+                "error": (row or {}).get("last_error") or "delivery could not be confirmed",
             }
         return {
             "success": False,
@@ -60,7 +62,7 @@ class NavReceiptOutboxService:
             "channel": "feishu",
             "bot": "刘看山",
             "receipt_key": receipt_key,
-            "error": (row or {}).get("last_error") or "receipt is waiting for retry",
+            "error": (row or {}).get("last_error") or result.get("error") or "receipt is waiting for retry",
         }
 
     def dispatch_pending(
@@ -69,6 +71,32 @@ class NavReceiptOutboxService:
         limit: int = 100,
         receipt_key: Optional[str] = None,
     ) -> Dict[str, Any]:
+        try:
+            notifications_enabled = config.feishu_notifications_enabled()
+        except ValueError as exc:
+            unknown = self.store.nav_receipt_unknown_summary(limit=limit, receipt_key=receipt_key)
+            return {
+                "success": False,
+                "status": "failed",
+                "error": str(exc),
+                "attempted": 0,
+                "sent": 0,
+                "failed": 0,
+                **unknown,
+                "results": [],
+            }
+        if not notifications_enabled:
+            unknown = self.store.nav_receipt_unknown_summary(limit=limit, receipt_key=receipt_key)
+            return {
+                "success": unknown["unknown"] == 0,
+                "status": "skipped",
+                "reason": "notifications_disabled",
+                "attempted": 0,
+                "sent": 0,
+                "failed": 0,
+                **unknown,
+                "results": [],
+            }
         claim_id = uuid4().hex
         rows = self.store.claim_due_nav_receipts(
             limit=limit,

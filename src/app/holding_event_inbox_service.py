@@ -7,6 +7,8 @@ import threading
 import time
 from typing import Any, Dict, Optional
 
+from src.storage import require_feishu_backend
+
 from .holdings_event_service import (
     ACTIONABLE_HOLDING_ACTIONS,
     HoldingEventTargetMismatch,
@@ -28,6 +30,7 @@ class HoldingEventInboxService:
         receiver_budget_seconds: float = 2.0,
         monotonic: Any = time.monotonic,
     ) -> None:
+        require_feishu_backend("holdings event listener")
         self.storage = storage
         self.store = store or OperationStateStore()
         self.workflow = workflow or HoldingsWorkflowService(

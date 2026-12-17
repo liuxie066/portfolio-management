@@ -38,7 +38,7 @@ MAINTENANCE_FIELDS = (
 
 @dataclass(frozen=True)
 class FieldState:
-    """One observed Feishu field state; missing is distinct from null."""
+    """One observed storage field state; missing is distinct from null."""
 
     state: str
     value: Any = None
@@ -86,20 +86,15 @@ class FreshNavRow:
 
 
 def _storage_repository(storage: Any) -> Any:
-    repository = getattr(storage, "nav_history", None)
-    if repository is not None and callable(
-        getattr(repository, "read_nav_maintenance_rows", None)
-    ):
-        return repository
     if callable(getattr(storage, "read_nav_maintenance_rows", None)):
         return storage
     raise AttributeError(
-        "nav_history maintenance requires fresh FieldState-aware repository reads"
+        "nav_history maintenance requires storage.read_nav_maintenance_rows protocol support"
     )
 
 
 def read_fresh_nav_rows(context: Any) -> list[FreshNavRow]:
-    """Read the complete account history from Feishu, never from local cache."""
+    """Read the complete account history from storage, never from local cache."""
 
     repository = _storage_repository(context.storage)
     raw_rows = repository.read_nav_maintenance_rows(context.account)
@@ -534,13 +529,10 @@ def restricted_patch(
     states: Mapping[str, FieldState],
     dry_run: bool = False,
 ) -> Any:
-    repository = getattr(context.storage, "nav_history", None)
-    patcher = getattr(repository, "patch_nav_maintenance_fields", None)
-    if not callable(patcher):
-        patcher = getattr(context.storage, "patch_nav_maintenance_fields", None)
+    patcher = getattr(context.storage, "patch_nav_maintenance_fields", None)
     if not callable(patcher):
         raise AttributeError(
-            "nav_history maintenance requires restricted field patch support"
+            "nav_history maintenance requires storage.patch_nav_maintenance_fields protocol support"
         )
     return patcher(
         record_id,

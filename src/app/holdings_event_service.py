@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 from src import config
+from src.storage import require_feishu_backend
 
 from .bitable_event_contract import (
     BITABLE_FILE_TYPE,
@@ -37,6 +38,7 @@ class HoldingsEventTarget:
 
     @classmethod
     def from_config(cls) -> "HoldingsEventTarget":
+        require_feishu_backend("holdings event listener")
         app_id = str(config.get("feishu.listener.app_id") or "").strip()
         if not app_id:
             raise ValueError("missing feishu.listener.app_id for holdings event listener")
