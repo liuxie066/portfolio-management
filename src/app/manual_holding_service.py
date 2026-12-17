@@ -488,7 +488,7 @@ class ManualHoldingService:
         db_path = CashFlowEffectStore.resolve_db_path()
         if not db_path.exists():
             return None
-        return CashFlowEffectStore(db_path=db_path)
+        return CashFlowEffectStore(db_path=db_path, read_only=True)
 
     def _assert_no_applying_cash_effect(
         self,

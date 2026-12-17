@@ -1,21 +1,29 @@
 """SQLite primary backup, read-only export, consistent recovery restore, and cold-start init."""
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 from datetime import date
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
-from typing import Any, Dict, Mapping, Optional
+import time
+from typing import Any, Callable, Dict, Iterator, Mapping, Optional
+from urllib import error as urllib_error
+from urllib import parse as urllib_parse
+from urllib import request as urllib_request
 
 from src import config
 from src.app.futu_mmf_shared import mmf_shared_configured
 from src.app.futu_sync_evidence import futu_holdings_digest_matches
 from src.app.nav_valuation_evidence_service import NavValuationEvidenceStore
 from src.process_lock import host_quiesce_exclusive, validate_quiesce_timeout
+from src.service.auth import BackupQuiesceCoordinator
+from src.service.bind import is_loopback_host
 
 from .connection import utc_now_iso
 from .migrations import verify_schema_readonly
@@ -778,6 +786,372 @@ def export_readonly(
     }
 
 
+ONLINE_QUIESCE_MAX_TTL_SECONDS = float(BackupQuiesceCoordinator.MAX_TTL_SECONDS)
+ONLINE_QUIESCE_MIN_TTL_SECONDS = 15.0
+ONLINE_QUIESCE_COPY_HEADROOM_SECONDS = 30.0
+ONLINE_QUIESCE_MAX_TIMEOUT_SECONDS = (
+    ONLINE_QUIESCE_MAX_TTL_SECONDS - ONLINE_QUIESCE_COPY_HEADROOM_SECONDS
+)
+
+
+def _validate_online_quiesce_lease(
+    lease: Any,
+    *,
+    requested_ttl: float,
+) -> tuple[str, float, dict[str, Any]]:
+    """Fail closed unless acquire returned an active quiesce lease with a non-empty lease_id."""
+    if not isinstance(lease, Mapping):
+        raise BackupQuiesceError(
+            "online quiesce acquire returned non-object lease payload",
+            code="ONLINE_QUIESCE_UNAVAILABLE",
+        )
+    if lease.get("success") is not True or lease.get("quiescing") is not True:
+        raise BackupQuiesceError(
+            "online quiesce acquire did not establish an active quiesce lease",
+            code="ONLINE_QUIESCE_UNAVAILABLE",
+        )
+    raw_lease_id = lease.get("lease_id")
+    if not isinstance(raw_lease_id, str) or not raw_lease_id.strip():
+        raise BackupQuiesceError(
+            "online quiesce acquire returned missing or empty lease_id",
+            code="ONLINE_QUIESCE_UNAVAILABLE",
+        )
+    lease_id = raw_lease_id.strip()
+    effective_ttl = float(requested_ttl)
+    raw_ttl = lease.get("ttl_seconds")
+    if raw_ttl is not None:
+        if isinstance(raw_ttl, bool):
+            raise BackupQuiesceError(
+                "online quiesce acquire returned invalid ttl_seconds",
+                code="ONLINE_QUIESCE_UNAVAILABLE",
+            )
+        try:
+            granted_ttl = float(raw_ttl)
+        except (TypeError, ValueError) as exc:
+            raise BackupQuiesceError(
+                f"online quiesce acquire returned non-numeric ttl_seconds: {raw_ttl!r}",
+                code="ONLINE_QUIESCE_UNAVAILABLE",
+            ) from exc
+        if not math.isfinite(granted_ttl) or granted_ttl <= 0:
+            raise BackupQuiesceError(
+                f"online quiesce acquire returned invalid ttl_seconds: {raw_ttl!r}",
+                code="ONLINE_QUIESCE_UNAVAILABLE",
+            )
+        effective_ttl = min(effective_ttl, granted_ttl)
+    return lease_id, effective_ttl, dict(lease)
+
+
+def _validate_online_quiesce_status(
+    status_payload: Any,
+    *,
+    expected_lease_id: str,
+) -> Optional[float]:
+    if not isinstance(status_payload, Mapping):
+        raise BackupQuiesceError(
+            "online quiesce status probe returned non-object payload",
+            code="ONLINE_QUIESCE_EXPIRED",
+        )
+    if status_payload.get("success") is not True or status_payload.get("quiescing") is not True:
+        raise BackupQuiesceError(
+            f"online quiesce lease {expected_lease_id} is no longer active",
+            code="ONLINE_QUIESCE_EXPIRED",
+        )
+    active_id = status_payload.get("lease_id")
+    if not isinstance(active_id, str) or active_id.strip() != expected_lease_id:
+        raise BackupQuiesceError(
+            f"online quiesce lease mismatch: expected {expected_lease_id!r}, got {active_id!r}",
+            code="ONLINE_QUIESCE_EXPIRED",
+        )
+    raw_remaining = status_payload.get("remaining_seconds")
+    if raw_remaining is None:
+        return None
+    if isinstance(raw_remaining, bool):
+        raise BackupQuiesceError(
+            f"online quiesce status probe returned invalid remaining_seconds: {raw_remaining!r}",
+            code="ONLINE_QUIESCE_EXPIRED",
+        )
+    try:
+        remaining_seconds = float(raw_remaining)
+    except (TypeError, ValueError) as exc:
+        raise BackupQuiesceError(
+            f"online quiesce status probe returned non-numeric remaining_seconds: {raw_remaining!r}",
+            code="ONLINE_QUIESCE_EXPIRED",
+        ) from exc
+    if not math.isfinite(remaining_seconds) or remaining_seconds <= 0:
+        raise BackupQuiesceError(
+            f"online quiesce lease {expected_lease_id} has no remaining TTL ({raw_remaining!r})",
+            code="ONLINE_QUIESCE_EXPIRED",
+        )
+    return remaining_seconds
+
+
+class _OnlineQuiesceLease(dict):
+    """Dict-compatible active online quiesce lease handle with deadline and status assertions."""
+
+    def __init__(
+        self,
+        lease_data: Mapping[str, Any],
+        *,
+        lease_id: str,
+        deadline_mono: float,
+        status_probe: Optional[Callable[[], Any]] = None,
+    ) -> None:
+        super().__init__(lease_data)
+        self.lease_id = lease_id
+        self.deadline_mono = float(deadline_mono)
+        self._status_probe = status_probe
+
+    def remaining_seconds(self) -> float:
+        return max(0.0, self.deadline_mono - time.monotonic())
+
+    def effective_lock_timeout(self, requested_timeout: float) -> float:
+        return min(float(requested_timeout), self.remaining_seconds())
+
+    def assert_active(self) -> None:
+        probe_started_mono = time.monotonic()
+        if probe_started_mono >= self.deadline_mono:
+            raise BackupQuiesceError(
+                f"online quiesce lease {self.lease_id} expired before backup completed",
+                code="ONLINE_QUIESCE_EXPIRED",
+            )
+        if self._status_probe is not None:
+            try:
+                status_payload = self._status_probe()
+            except BackupQuiesceError:
+                raise
+            except Exception as exc:
+                raise BackupQuiesceError(
+                    f"failed to verify active online quiesce lease {self.lease_id}: {exc}",
+                    code="ONLINE_QUIESCE_EXPIRED",
+                ) from exc
+            reported_remaining = _validate_online_quiesce_status(
+                status_payload,
+                expected_lease_id=self.lease_id,
+            )
+            if reported_remaining is not None:
+                self.deadline_mono = min(
+                    self.deadline_mono,
+                    probe_started_mono + reported_remaining,
+                )
+            if time.monotonic() >= self.deadline_mono:
+                raise BackupQuiesceError(
+                    f"online quiesce lease {self.lease_id} expired before backup completed",
+                    code="ONLINE_QUIESCE_EXPIRED",
+                )
+
+
+@contextmanager
+def _online_api_quiesce_barrier(
+    *,
+    service_url: Optional[str],
+    quiesce_client: Optional[Any],
+    timeout: float,
+) -> Iterator[_OnlineQuiesceLease]:
+    """Notify the running local API to quiesce writes/claims before taking LOCK_EX."""
+    validated_timeout = validate_quiesce_timeout(timeout)
+    assert validated_timeout is not None
+    if validated_timeout > ONLINE_QUIESCE_MAX_TIMEOUT_SECONDS:
+        raise BackupQuiesceError(
+            f"online quiesce timeout ({validated_timeout:.2f}s) exceeds maximum supported online "
+            f"quiesce window ({ONLINE_QUIESCE_MAX_TIMEOUT_SECONDS:.0f}s; max lease TTL is "
+            f"{ONLINE_QUIESCE_MAX_TTL_SECONDS:.0f}s with {ONLINE_QUIESCE_COPY_HEADROOM_SECONDS:.0f}s "
+            "copy headroom)",
+            code="ONLINE_QUIESCE_TIMEOUT_EXCEEDED",
+        )
+    ttl_seconds = min(
+        ONLINE_QUIESCE_MAX_TTL_SECONDS,
+        max(
+            ONLINE_QUIESCE_MIN_TTL_SECONDS,
+            float(validated_timeout) + ONLINE_QUIESCE_COPY_HEADROOM_SECONDS,
+        ),
+    )
+    reason = "consistent-recovery-backup"
+
+    if quiesce_client is not None:
+        if hasattr(quiesce_client, "acquire") and callable(quiesce_client.acquire):
+            acquired_mono = time.monotonic()
+            try:
+                raw_lease = quiesce_client.acquire(ttl_seconds=ttl_seconds, reason=reason)
+            except RuntimeError as exc:
+                raise BackupQuiesceError(str(exc), code="ONLINE_QUIESCE_CONFLICT") from exc
+            except Exception as exc:
+                raise BackupQuiesceError(
+                    f"failed to acquire online quiesce barrier: {exc}",
+                    code="ONLINE_QUIESCE_UNAVAILABLE",
+                ) from exc
+            lease_id, effective_ttl, lease_dict = _validate_online_quiesce_lease(
+                raw_lease,
+                requested_ttl=ttl_seconds,
+            )
+            status_probe = (
+                quiesce_client.status
+                if hasattr(quiesce_client, "status") and callable(quiesce_client.status)
+                else None
+            )
+            lease_handle = _OnlineQuiesceLease(
+                lease_dict,
+                lease_id=lease_id,
+                deadline_mono=acquired_mono + effective_ttl,
+                status_probe=status_probe,
+            )
+            try:
+                yield lease_handle
+            finally:
+                try:
+                    quiesce_client.release(lease_id=lease_id)
+                except Exception:
+                    pass
+            return
+
+        if hasattr(quiesce_client, "post") and callable(quiesce_client.post):
+            acquired_mono = time.monotonic()
+            resp = quiesce_client.post(
+                "/internal/backup-quiesce/acquire",
+                json={"ttl_seconds": ttl_seconds, "reason": reason},
+            )
+            if resp.status_code == 409:
+                raise BackupQuiesceError(
+                    "online quiesce barrier is already active",
+                    code="ONLINE_QUIESCE_CONFLICT",
+                )
+            if resp.status_code != 200:
+                raise BackupQuiesceError(
+                    f"online quiesce acquire returned HTTP {resp.status_code}",
+                    code="ONLINE_QUIESCE_UNAVAILABLE",
+                )
+            try:
+                raw_lease = resp.json()
+            except Exception as exc:
+                raise BackupQuiesceError(
+                    f"online quiesce acquire returned invalid JSON: {exc}",
+                    code="ONLINE_QUIESCE_UNAVAILABLE",
+                ) from exc
+            lease_id, effective_ttl, lease_dict = _validate_online_quiesce_lease(
+                raw_lease,
+                requested_ttl=ttl_seconds,
+            )
+
+            def _probe_http_client() -> Any:
+                status_resp = quiesce_client.get("/internal/backup-quiesce/status")
+                if status_resp.status_code != 200:
+                    raise BackupQuiesceError(
+                        f"online quiesce status returned HTTP {status_resp.status_code}",
+                        code="ONLINE_QUIESCE_EXPIRED",
+                    )
+                return status_resp.json()
+
+            status_probe = (
+                _probe_http_client
+                if hasattr(quiesce_client, "get") and callable(quiesce_client.get)
+                else None
+            )
+            lease_handle = _OnlineQuiesceLease(
+                lease_dict,
+                lease_id=lease_id,
+                deadline_mono=acquired_mono + effective_ttl,
+                status_probe=status_probe,
+            )
+            try:
+                yield lease_handle
+            finally:
+                try:
+                    quiesce_client.post(
+                        "/internal/backup-quiesce/release",
+                        json={"lease_id": lease_id},
+                    )
+                except Exception:
+                    pass
+            return
+
+        raise BackupQuiesceError(
+            "invalid quiesce_client: expected acquire/release methods or HTTP post client",
+            code="ONLINE_QUIESCE_UNAVAILABLE",
+        )
+
+    resolved_url = str(service_url or config.get_service_url()).rstrip("/")
+    parsed = urllib_parse.urlparse(resolved_url)
+    if parsed.scheme not in {"http", "https"} or not is_loopback_host(parsed.hostname or ""):
+        raise BackupQuiesceError(
+            f"online quiesce endpoint must target a loopback service URL, got {resolved_url!r}",
+            code="ONLINE_QUIESCE_UNAVAILABLE",
+        )
+
+    http_timeout = min(5.0, max(1.0, float(validated_timeout) if validated_timeout > 0 else 5.0))
+    acquire_body = json.dumps({"ttl_seconds": ttl_seconds, "reason": reason}).encode("utf-8")
+    acquire_req = urllib_request.Request(
+        f"{resolved_url}/internal/backup-quiesce/acquire",
+        data=acquire_body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    acquired_mono = time.monotonic()
+    try:
+        with urllib_request.urlopen(acquire_req, timeout=http_timeout) as response:
+            if response.status != 200:
+                raise BackupQuiesceError(
+                    f"online quiesce acquire failed with HTTP {response.status}",
+                    code="ONLINE_QUIESCE_UNAVAILABLE",
+                )
+            raw_lease = json.loads(response.read().decode("utf-8"))
+    except urllib_error.HTTPError as exc:
+        if exc.code == 409:
+            raise BackupQuiesceError(
+                "online quiesce barrier is already active on API service",
+                code="ONLINE_QUIESCE_CONFLICT",
+            ) from exc
+        raise BackupQuiesceError(
+            f"online quiesce acquire rejected with HTTP {exc.code}",
+            code="ONLINE_QUIESCE_UNAVAILABLE",
+        ) from exc
+    except BackupQuiesceError:
+        raise
+    except Exception as exc:
+        raise BackupQuiesceError(
+            f"failed to reach loopback online quiesce endpoint {resolved_url}: {exc}",
+            code="ONLINE_QUIESCE_UNAVAILABLE",
+        ) from exc
+
+    lease_id, effective_ttl, lease_dict = _validate_online_quiesce_lease(
+        raw_lease,
+        requested_ttl=ttl_seconds,
+    )
+
+    def _probe_urllib_status() -> Any:
+        status_req = urllib_request.Request(
+            f"{resolved_url}/internal/backup-quiesce/status",
+            method="GET",
+        )
+        with urllib_request.urlopen(status_req, timeout=http_timeout) as response:
+            if response.status != 200:
+                raise BackupQuiesceError(
+                    f"online quiesce status failed with HTTP {response.status}",
+                    code="ONLINE_QUIESCE_EXPIRED",
+                )
+            return json.loads(response.read().decode("utf-8"))
+
+    lease_handle = _OnlineQuiesceLease(
+        lease_dict,
+        lease_id=lease_id,
+        deadline_mono=acquired_mono + effective_ttl,
+        status_probe=_probe_urllib_status,
+    )
+    try:
+        yield lease_handle
+    finally:
+        release_body = json.dumps({"lease_id": lease_id}).encode("utf-8")
+        release_req = urllib_request.Request(
+            f"{resolved_url}/internal/backup-quiesce/release",
+            data=release_body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib_request.urlopen(release_req, timeout=http_timeout):
+                pass
+        except Exception:
+            pass
+
+
 def backup_consistent_recovery(
     *,
     out_dir: Path | str,
@@ -787,15 +1161,12 @@ def backup_consistent_recovery(
     operation_db_path: Optional[Path | str] = None,
     quiesce_mode: str = "maintenance",
     timeout: float = 30.0,
+    service_url: Optional[str] = None,
+    quiesce_client: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Capture a host-quiesced consistent recovery set (3 DBs + evidence + manifest)."""
     normalized_mode = str(quiesce_mode or "").strip().lower()
-    if normalized_mode == "online":
-        raise BackupQuiesceError(
-            "online quiesce barrier is not enabled yet (requires PR-5 API quiesce endpoint)",
-            code="ONLINE_QUIESCE_NOT_ENABLED",
-        )
-    if normalized_mode != "maintenance":
+    if normalized_mode not in {"maintenance", "online"}:
         raise ValueError(
             f"unsupported quiesce_mode: {quiesce_mode!r}; expected 'maintenance' or 'online'"
         )
@@ -803,6 +1174,25 @@ def backup_consistent_recovery(
         raise ValueError("timeout must be a finite non-negative number, got None")
     validated_timeout = validate_quiesce_timeout(timeout)
     assert validated_timeout is not None
+
+    if normalized_mode == "online":
+        if (
+            quiesce_client is None
+            and service_url is None
+            and not config.get_backup_online_quiesce_enabled()
+        ):
+            raise BackupQuiesceError(
+                "online quiesce barrier is not enabled (set service.backup_quiesce.enabled=true or pass service_url)",
+                code="ONLINE_QUIESCE_NOT_ENABLED",
+            )
+        if validated_timeout > ONLINE_QUIESCE_MAX_TIMEOUT_SECONDS:
+            raise BackupQuiesceError(
+                f"online quiesce timeout ({validated_timeout:.2f}s) exceeds maximum supported online "
+                f"quiesce window ({ONLINE_QUIESCE_MAX_TIMEOUT_SECONDS:.0f}s; max lease TTL is "
+                f"{ONLINE_QUIESCE_MAX_TTL_SECONDS:.0f}s with {ONLINE_QUIESCE_COPY_HEADROOM_SECONDS:.0f}s "
+                "copy headroom)",
+                code="ONLINE_QUIESCE_TIMEOUT_EXCEEDED",
+            )
 
     resolved_data_dir = (
         Path(data_dir).expanduser().resolve()
@@ -850,73 +1240,106 @@ def backup_consistent_recovery(
         )
     )
 
-    with host_quiesce_exclusive(data_dir=resolved_data_dir, timeout=validated_timeout):
-        target_dir.parent.mkdir(parents=True, exist_ok=True)
-        stage_dir = Path(
-            tempfile.mkdtemp(prefix=f".{target_dir.name}.staging-", dir=str(target_dir.parent))
+    api_quiesce_ctx = (
+        _online_api_quiesce_barrier(
+            service_url=service_url,
+            quiesce_client=quiesce_client,
+            timeout=validated_timeout,
         )
-        try:
-            _sqlite_backup_file(portfolio_src, stage_dir / "portfolio.sqlite3")
-            _sqlite_backup_file(effects_src, stage_dir / "cash_flow_effects.sqlite3")
-            _sqlite_backup_file(operation_src, stage_dir / "pm_operation_state.sqlite3")
+        if normalized_mode == "online"
+        else nullcontext()
+    )
 
-            # Copy local evidence artifacts present in data_dir.
-            for subdir_name in ("futu_sync_receipts", "nav_valuation_evidence"):
-                src_sub = resolved_data_dir / subdir_name
-                if src_sub.is_dir():
-                    shutil.copytree(src_sub, stage_dir / subdir_name)
-            comp_src = resolved_data_dir / "compensation_tasks.jsonl"
-            if comp_src.is_file():
-                shutil.copy2(comp_src, stage_dir / "compensation_tasks.jsonl")
+    with api_quiesce_ctx as online_lease:
+        if isinstance(online_lease, _OnlineQuiesceLease):
+            online_lease.assert_active()
+            lock_timeout = online_lease.effective_lock_timeout(validated_timeout)
+        else:
+            lock_timeout = validated_timeout
+        with host_quiesce_exclusive(data_dir=resolved_data_dir, timeout=lock_timeout):
+            def _assert_online_lease() -> None:
+                if isinstance(online_lease, _OnlineQuiesceLease):
+                    online_lease.assert_active()
 
-            external_mmf = _scan_external_mmf_dir()
-            verification = _verify_recovery_bundle_contents(stage_dir)
+            _assert_online_lease()
+            target_dir.parent.mkdir(parents=True, exist_ok=True)
+            stage_dir = Path(
+                tempfile.mkdtemp(prefix=f".{target_dir.name}.staging-", dir=str(target_dir.parent))
+            )
+            try:
+                for src_db, dst_name in (
+                    (portfolio_src, "portfolio.sqlite3"),
+                    (effects_src, "cash_flow_effects.sqlite3"),
+                    (operation_src, "pm_operation_state.sqlite3"),
+                ):
+                    _assert_online_lease()
+                    _sqlite_backup_file(src_db, stage_dir / dst_name)
 
-            files_manifest: dict[str, dict[str, Any]] = {}
-            for file_path in sorted(stage_dir.rglob("*")):
-                if not file_path.is_file():
-                    continue
-                rel = file_path.relative_to(stage_dir).as_posix()
-                sha, size = _sha256_file(file_path)
-                files_manifest[rel] = {
-                    "sha256": sha,
-                    "size_bytes": size,
-                    "required": rel in REQUIRED_RECOVERY_DBS,
+                # Copy local evidence artifacts present in data_dir.
+                _assert_online_lease()
+                for subdir_name in ("futu_sync_receipts", "nav_valuation_evidence"):
+                    src_sub = resolved_data_dir / subdir_name
+                    if src_sub.is_dir():
+                        _assert_online_lease()
+                        shutil.copytree(src_sub, stage_dir / subdir_name)
+                comp_src = resolved_data_dir / "compensation_tasks.jsonl"
+                if comp_src.is_file():
+                    _assert_online_lease()
+                    shutil.copy2(comp_src, stage_dir / "compensation_tasks.jsonl")
+
+                _assert_online_lease()
+                external_mmf = _scan_external_mmf_dir()
+                _assert_online_lease()
+                verification = _verify_recovery_bundle_contents(stage_dir)
+
+                _assert_online_lease()
+                files_manifest: dict[str, dict[str, Any]] = {}
+                for file_path in sorted(stage_dir.rglob("*")):
+                    if not file_path.is_file():
+                        continue
+                    rel = file_path.relative_to(stage_dir).as_posix()
+                    sha, size = _sha256_file(file_path)
+                    files_manifest[rel] = {
+                        "sha256": sha,
+                        "size_bytes": size,
+                        "required": rel in REQUIRED_RECOVERY_DBS,
+                    }
+
+                manifest = {
+                    "manifest_version": MANIFEST_VERSION,
+                    "mode": "consistent-recovery",
+                    "quiesce_mode": normalized_mode,
+                    "created_at_utc": utc_now_iso(),
+                    "portfolio_schema_version": verification["portfolio"]["schema_version"],
+                    "portfolio_write_seq": verification["portfolio"]["write_seq"],
+                    "portfolio_database_id": verification["portfolio"]["database_id"],
+                    "effects_cutover_date": verification["effects_cutover_date"],
+                    "effects_database_id": verification["effects_database_id"],
+                    "files": files_manifest,
+                    "external_mmf_funding": external_mmf,
+                    "verification": verification,
                 }
+                manifest_bytes = json.dumps(
+                    manifest,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    indent=2,
+                ).encode("utf-8") + b"\n"
+                manifest_path = stage_dir / "manifest.json"
+                with manifest_path.open("wb") as handle:
+                    handle.write(manifest_bytes)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
 
-            manifest = {
-                "manifest_version": MANIFEST_VERSION,
-                "mode": "consistent-recovery",
-                "quiesce_mode": normalized_mode,
-                "created_at_utc": utc_now_iso(),
-                "portfolio_schema_version": verification["portfolio"]["schema_version"],
-                "portfolio_write_seq": verification["portfolio"]["write_seq"],
-                "portfolio_database_id": verification["portfolio"]["database_id"],
-                "effects_cutover_date": verification["effects_cutover_date"],
-                "effects_database_id": verification["effects_database_id"],
-                "files": files_manifest,
-                "external_mmf_funding": external_mmf,
-                "verification": verification,
-            }
-            manifest_bytes = json.dumps(
-                manifest,
-                ensure_ascii=False,
-                sort_keys=True,
-                indent=2,
-            ).encode("utf-8") + b"\n"
-            manifest_path = stage_dir / "manifest.json"
-            with manifest_path.open("wb") as handle:
-                handle.write(manifest_bytes)
-                handle.flush()
-                os.fsync(handle.fileno())
-            manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+                _assert_online_lease()
 
-            if target_dir.exists():
-                target_dir.rmdir()
-            stage_dir.rename(target_dir)
-        except Exception:
-            shutil.rmtree(stage_dir, ignore_errors=True)
-            raise
+                if target_dir.exists():
+                    target_dir.rmdir()
+                stage_dir.rename(target_dir)
+            except Exception:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                raise
 
     return {
         "success": True,

@@ -201,10 +201,14 @@ def test_http_service_allows_only_actual_loopback_clients():
 
 def test_http_service_explicit_remote_override_and_env(monkeypatch):
     service = FakePortfolioService()
-    assert _client(create_app(service=service, allow_remote=True), "203.0.113.5").get("/health").status_code == 200
+    resp_flag = _client(create_app(service=service, allow_remote=True), "203.0.113.5").get("/health")
+    assert resp_flag.status_code == 403
+    assert resp_flag.json()["error_code"] == "LOOPBACK_ONLY_ROUTE"
 
     monkeypatch.setenv("PORTFOLIO_SERVICE_ALLOW_REMOTE", "true")
-    assert _client(create_app(service=service), "203.0.113.5").get("/health").status_code == 200
+    resp_env = _client(create_app(service=service), "203.0.113.5").get("/health")
+    assert resp_env.status_code == 403
+    assert resp_env.json()["error_code"] == "LOOPBACK_ONLY_ROUTE"
 
 
 def test_http_service_routes_delegate_to_portfolio_service():

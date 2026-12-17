@@ -10,6 +10,7 @@ import uuid
 from typing import Any, Dict, Optional, Protocol, Sequence
 
 from src import config
+from src.domain.holding_mutations import HoldingMutationConflictError
 from src.domain.holdings import (
     ProviderNumericFact,
     ProviderValueState,
@@ -933,6 +934,15 @@ class FutuBalanceSyncService:
                     "positions": [item.__dict__ for item in items],
                     "summary": summary,
                 })
+                if isinstance(exc, HoldingMutationConflictError):
+                    failure["conflict"] = True
+                    failure["conflict_code"] = (
+                        "LOSSY_PRECISION_OVERWRITE"
+                        if "lossy float overwrite" in str(exc).lower()
+                        else "HOLDING_MUTATION_CONFLICT"
+                    )
+                    if write_stage == "positions":
+                        failure["partial_write_possible"] = False
                 self._attach_reconciliation(snapshot, failure, account=account, broker=broker)
                 return self._persist_receipt_if_required(snapshot, failure)
 
@@ -1606,8 +1616,12 @@ class FutuBalanceSyncService:
                 if target is not None and target_quantity != 0 and target.average_cost is not None
                 else None
             )
-            quantity_changed = _decimal(current_quantity) != _decimal(target_quantity)
-            cost_changed = current_cost != target_cost
+            current_exact_quantity = current.exact_quantity if current is not None else Decimal("0")
+            target_exact_quantity = _decimal(target_quantity)
+            quantity_changed = current_exact_quantity != target_exact_quantity
+            current_exact_cost = current.exact_avg_cost if current is not None else None
+            target_exact_cost = _decimal(target_cost) if target_cost is not None else None
+            cost_changed = current_exact_cost != target_exact_cost
 
             if current is None and target_quantity == 0:
                 action = "unchanged"

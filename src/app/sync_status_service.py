@@ -220,7 +220,7 @@ class SyncStatusService:
             db_path = CashFlowEffectStore.resolve_db_path()
             if not db_path.exists():
                 return {}
-            store = CashFlowEffectStore(db_path=db_path)
+            store = CashFlowEffectStore(db_path=db_path, read_only=True)
         unresolved = store.list_effects(latest_only=True, states=UNRESOLVED_STATES)
         live_flow_accounts: Optional[dict[str, str]] = None
         if any(
@@ -636,6 +636,8 @@ class SyncStatusService:
                 "compensation_pending_effect_count": len(comp_effects),
                 "pending_fx_confirmation_count": len(fx_gaps),
                 "valuation_freshness": freshness,
+                "blocker_count": len(blocker_gaps),
+                "warning_count": len(warning_gaps),
                 "gaps": gaps,
             }
             account_reports.append(acc_report)
