@@ -35,9 +35,9 @@ def _snapshot(
             "fund_value": fund_value,
         },
         "position_data": {
-            "cash_ratio": cash_value / total_value,
-            "stock_ratio": stock_value / total_value,
-            "fund_ratio": fund_value / total_value,
+            "cash_ratio": cash_value / total_value if total_value > 0 else 0.0,
+            "stock_ratio": stock_value / total_value if total_value > 0 else 0.0,
+            "fund_ratio": fund_value / total_value if total_value > 0 else 0.0,
         },
     }
 
@@ -186,3 +186,35 @@ def test_top_holding_weight_needs_a_positive_known_total():
     from src.domain.report.holdings_projection import merge_top_holdings
     for total in (0, -100):
         assert merge_top_holdings([{"code": "A", "quantity": 1, "market_value": 100}], total)[0]["weight"] is None
+
+
+def test_full_report_distribution_returns_list_across_empty_and_multi_category():
+    # 1. Non-empty multi-category distribution returns list of by_type rows
+    by_type = [
+        {"type": "stock", "value": 700.0, "ratio": 0.7},
+        {"type": "fund", "value": 200.0, "ratio": 0.2},
+        {"type": "cash", "value": 100.0, "ratio": 0.1},
+    ]
+    svc_full = ReportQueryService(
+        account="a",
+        storage=SimpleNamespace(),
+        portfolio=SimpleNamespace(),
+        read_service=SimpleNamespace(get_distribution=lambda holdings_data: {"success": True, "by_type": by_type}),
+    )
+    report_full = svc_full.full_report(snapshot=_snapshot(), navs=[])
+    assert report_full["success"] is True
+    assert isinstance(report_full["distribution"], list)
+    assert report_full["distribution"] == by_type
+
+    # 2. Empty holdings / empty distribution returns empty list
+    empty_snapshot = _snapshot(total_value=0.0, cash_value=0.0, stock_value=0.0, fund_value=0.0)
+    empty_snapshot["position_data"] = {"cash_ratio": 0.0, "stock_ratio": 0.0, "fund_ratio": 0.0}
+    svc_empty = ReportQueryService(
+        account="a",
+        storage=SimpleNamespace(),
+        portfolio=SimpleNamespace(),
+        read_service=SimpleNamespace(get_distribution=lambda holdings_data: {"success": True, "by_type": []}),
+    )
+    report_empty = svc_empty.full_report(snapshot=empty_snapshot, navs=[])
+    assert report_empty["success"] is True
+    assert report_empty["distribution"] == []

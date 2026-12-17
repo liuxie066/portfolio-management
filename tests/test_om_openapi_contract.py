@@ -18,6 +18,7 @@ def test_checked_in_openapi_matches_fastapi_and_manifest() -> None:
     assert manifest["release_state"] == "unreleased"
     assert manifest["contract_release"] is None
     assert "source_commit" not in manifest
+    assert manifest["sha256"] == "bc191d74793790e19cec3f2f1fec2056708d700779adbf0275a14c305aa1bcee"
     assert manifest["sha256"] == hashlib.sha256(CONTRACT.read_bytes()).hexdigest()
 
 
@@ -58,6 +59,13 @@ def test_openapi_required_response_contracts_are_machine_readable() -> None:
         assert response["headers"]["X-PM-API-Version"]["schema"]["const"] == "portfolio.api.v1"
     assert "NavRecordRequest" not in document["components"]["schemas"]
     assert "DailyNavJobRequest" not in document["components"]["schemas"]
+    full_report_schema = document["components"]["schemas"]["FullReportResponse"]
+    assert "distribution" in full_report_schema["required"]
+    assert full_report_schema["properties"]["distribution"] == {
+        "additionalProperties": True,
+        "title": "Distribution",
+        "type": "object",
+    }
 
 
 def test_agent_routes_are_live_but_not_in_published_om_contract():

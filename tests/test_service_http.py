@@ -154,7 +154,7 @@ class FakePortfolioService:
             "nav": None,
             "returns": {},
             "top_holdings": [],
-            "distribution": {},
+            "distribution": [],
         }
 
     def generate_report(self, **kwargs):
@@ -507,6 +507,9 @@ def test_om_facing_v1_routes_match_legacy_and_expose_version_headers():
         assert versioned_payload.pop("freshness")["status"] == "fresh"
         assert versioned_payload.pop("retrieved_at_utc").endswith("Z")
         legacy_payload = {key: value for key, value in legacy.json().items() if value is not None}
+        if legacy_path == "/report/full":
+            assert isinstance(legacy_payload["distribution"], list)
+            assert versioned_payload.pop("distribution") == {"by_type": legacy_payload.pop("distribution")}
         assert versioned_payload == legacy_payload
         assert versioned.headers["x-pm-api-version"] == "portfolio.api.v1"
         assert legacy.headers["deprecation"] == "true"
@@ -634,3 +637,216 @@ def test_openapi_contract_contains_only_real_om_v1_capabilities():
     assert {"success", "accounts", "count", "freshness", "retrieved_at_utc"} <= set(accounts_schema["required"])
     holdings_schema = schema["components"]["schemas"]["HoldingsResponse"]
     assert {"success", "count", "freshness", "retrieved_at_utc"} <= set(holdings_schema["required"])
+    full_report_schema = schema["components"]["schemas"]["FullReportResponse"]
+    assert {"success", "generated_at", "overview", "returns", "top_holdings", "distribution", "freshness", "retrieved_at_utc"} <= set(
+        full_report_schema["required"]
+    )
+    assert full_report_schema["properties"]["distribution"]["type"] == "object"
+
+
+def test_full_report_response_model_requires_object_distribution():
+    import pytest
+    from pydantic import ValidationError
+    from src.service.http import FullReportResponse
+
+    base = {
+        "success": True,
+        "freshness": {
+            "status": "fresh",
+            "trust_status": "trusted",
+            "observed_at_utc": "2026-07-26T01:00:00Z",
+            "dataset_ids": ["pm.holdings_quantity"],
+            "reason_codes": [],
+        },
+        "retrieved_at_utc": "2026-07-26T01:00:01Z",
+        "generated_at": "2026-07-26T09:00:00",
+        "overview": {"total_value": 100.0},
+        "returns": {},
+        "top_holdings": [],
+    }
+    valid_empty = FullReportResponse(**base, distribution={"by_type": []})
+    assert valid_empty.distribution == {"by_type": []}
+    valid_items = FullReportResponse(
+        **base,
+        distribution={"by_type": [{"type": "stock", "value": 100.0, "ratio": 1.0}]},
+    )
+    assert valid_items.distribution == {"by_type": [{"type": "stock", "value": 100.0, "ratio": 1.0}]}
+    with pytest.raises(ValidationError):
+        FullReportResponse(**base, distribution=[])
+
+
+def test_v1_full_report_real_service_path_multi_currency_and_empty_account(tmp_path, monkeypatch):
+    from src.app.operation_state_store import OperationStateStore
+    from src.models import AssetClass, AssetType, Holding
+    from src.portfolio import PortfolioManager
+    from src.storage.sqlite.storage import SqliteStorage
+
+    class _OfflinePriceFetcher:
+        _PRICES = {
+            "600519": {"price": 1500.0, "cny_price": 1500.0, "currency": "CNY", "exchange_rate": 1.0},
+            "AAPL": {"price": 200.0, "cny_price": 1440.0, "currency": "USD", "exchange_rate": 7.2},
+            "00700": {"price": 400.0, "cny_price": 368.0, "currency": "HKD", "exchange_rate": 0.92},
+            "510300": {"price": 4.0, "cny_price": 4.0, "currency": "CNY", "exchange_rate": 1.0},
+            "USD-CASH": {"price": 1.0, "cny_price": 7.2, "currency": "USD", "exchange_rate": 7.2},
+            "CNY-CASH": {"price": 1.0, "cny_price": 1.0, "currency": "CNY", "exchange_rate": 1.0},
+        }
+        _FX = {"USDCNY": 7.2, "HKDCNY": 0.92}
+        _CUR_FX = {"CNY": 1.0, "USD": 7.2, "HKD": 0.92}
+
+        def fetch(self, code: str, **_kwargs):
+            row = self._PRICES.get(code)
+            return dict(row) if row is not None else None
+
+        def fetch_batch(self, codes, **_kwargs):
+            return {c: dict(self._PRICES[c]) for c in codes if c in self._PRICES}
+
+        def get_exchange_rate(self, currency: str) -> float:
+            return self._CUR_FX[currency]
+
+        def get_exchange_rates_with_status(self):
+            return dict(self._FX), {"status": "ok"}
+
+        def get_cny_price(self, code: str, price: float, currency: str) -> float:
+            return price * self._CUR_FX[currency]
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.setenv("PM_DATA_DIR", str(data_dir))
+    sqlite_storage = SqliteStorage(
+        db_path=tmp_path / "report_full.sqlite3",
+        data_dir=data_dir,
+        auto_initialize=True,
+    )
+    for holding in (
+        Holding(
+            asset_id="600519", asset_name="贵州茅台", asset_type=AssetType.A_STOCK,
+            account="multi", quantity=2.0, currency="CNY", broker="招商", asset_class=AssetClass.CN_ASSET,
+        ),
+        Holding(
+            asset_id="AAPL", asset_name="Apple", asset_type=AssetType.US_STOCK,
+            account="multi", quantity=1.0, currency="USD", broker="IBKR", asset_class=AssetClass.US_ASSET,
+        ),
+        Holding(
+            asset_id="00700", asset_name="腾讯控股", asset_type=AssetType.HK_STOCK,
+            account="multi", quantity=5.0, currency="HKD", broker="富途", asset_class=AssetClass.HK_ASSET,
+        ),
+        Holding(
+            asset_id="510300", asset_name="沪深300ETF", asset_type=AssetType.EXCHANGE_FUND,
+            account="multi", quantity=500.0, currency="CNY", broker="招商", asset_class=AssetClass.CN_ASSET,
+        ),
+        Holding(
+            asset_id="USD-CASH", asset_name="美元现金", asset_type=AssetType.CASH,
+            account="multi", quantity=100.0, currency="USD", broker="IBKR", asset_class=AssetClass.CASH,
+        ),
+        Holding(
+            asset_id="CNY-CASH", asset_name="人民币现金", asset_type=AssetType.CASH,
+            account="multi", quantity=280.0, currency="CNY", broker="招商", asset_class=AssetClass.CASH,
+        ),
+    ):
+        sqlite_storage.upsert_holding(holding)
+
+    pf = _OfflinePriceFetcher()
+    monkeypatch.setattr("src.price_fetcher.PriceFetcher", lambda *_a, **_kw: pf)
+    op_store = OperationStateStore(db_path=data_dir / "pm_operation_state.sqlite3", data_dir=data_dir)
+    svc = PortfolioService(
+        storage=sqlite_storage,
+        portfolio=PortfolioManager(sqlite_storage, price_fetcher=pf),
+        price_fetcher=pf,
+        operation_state_store=op_store,
+        default_account="multi",
+    )
+    client = _client(create_app(service=svc))
+
+    # 1. Multi-currency, multi-category non-empty account
+    v1_resp = client.get("/api/v1/report/full", params={"account": "multi"})
+    legacy_resp = client.get("/report/full", params={"account": "multi"})
+    assert v1_resp.status_code == 200
+    assert legacy_resp.status_code == 200
+    assert v1_resp.headers["x-pm-api-version"] == "portfolio.api.v1"
+
+    v1_body = v1_resp.json()
+    legacy_body = legacy_resp.json()
+    assert v1_body["success"] is True
+    assert isinstance(v1_body["generated_at"], str) and v1_body["generated_at"]
+    assert isinstance(v1_body["overview"], dict)
+    assert isinstance(v1_body["returns"], dict)
+    assert isinstance(v1_body["top_holdings"], list) and len(v1_body["top_holdings"]) > 0
+    assert isinstance(v1_body["distribution"], dict) and len(v1_body["distribution"]["by_type"]) == 3
+    assert "freshness" in v1_body and v1_body["retrieved_at_utc"].endswith("Z")
+
+    # Stock = 3000 + 1440 + 1840 = 6280, Fund = 2000, Cash = 720 + 280 = 1000, Total = 9280
+    by_type = {row["type"]: row for row in v1_body["distribution"]["by_type"]}
+    assert [row["type"] for row in v1_body["distribution"]["by_type"]] == ["stock", "fund", "cash"]
+    assert by_type["stock"]["value"] == 6280.0
+    assert by_type["fund"]["value"] == 2000.0
+    assert by_type["cash"]["value"] == 1000.0
+    assert abs(sum(row["ratio"] for row in v1_body["distribution"]["by_type"]) - 1.0) < 1e-9
+    assert v1_body["distribution"] == {"by_type": legacy_body["distribution"]}
+
+    sqlite_storage.upsert_holding(Holding(
+        asset_id="MISSING", asset_name="Synthetic unpriced", asset_type=AssetType.A_STOCK,
+        account="unpriced", quantity=100, currency="CNY", broker="offline",
+    ))
+    missing_bodies = [client.get(path, params={"account": "unpriced"}).json()
+                      for path in ("/api/v1/report/full", "/report/full")]
+    assert missing_bodies[0]["distribution"] == {"by_type": missing_bodies[1]["distribution"]}
+    for body in missing_bodies:
+        row = next(r for r in body["top_holdings"] if r["code"] == "MISSING")
+        assert row["market_value"] is None
+        assert row["weight"] is None
+
+    # 2. Empty account (no holdings, no NAV)
+    empty_v1 = client.get("/api/v1/report/full", params={"account": "empty"})
+    empty_legacy = client.get("/report/full", params={"account": "empty"})
+    assert empty_v1.status_code == 200
+    assert empty_legacy.status_code == 200
+    assert empty_v1.headers["x-pm-api-version"] == "portfolio.api.v1"
+    empty_body = empty_v1.json()
+    assert empty_body["success"] is True
+    assert empty_body["distribution"] == {"by_type": []}
+    assert empty_body["top_holdings"] == []
+    assert empty_body["overview"]["total_value"] == 0
+    assert "nav" not in empty_body
+    assert empty_body["distribution"] == {"by_type": empty_legacy.json()["distribution"]}
+
+
+def test_full_report_projection_preserves_input_and_fails_closed():
+    import pytest
+    from src.service.http import _project_v1_full_report
+    from fastapi.exceptions import ResponseValidationError
+
+    for rows in ([], [{"type": "stock", "value": 100, "ratio": 1}]):
+        source = {"success": True, "distribution": rows}
+        projected = _project_v1_full_report(source)
+        assert source["distribution"] is rows
+        assert projected is not source
+        assert projected["distribution"] == {"by_type": rows}
+        assert projected["distribution"]["by_type"] is not rows
+        wrapped = {"success": True, "distribution": {"by_type": rows, "extra": 1}}
+        assert _project_v1_full_report(wrapped)["distribution"] == {"by_type": rows, "extra": 1}
+    for raw in (None, {}, ["bad"], {"by_type": [1]}, 7):
+        service = FakePortfolioService()
+        source = service.full_report(account="alice")
+        source["distribution"] = raw
+        service.full_report = lambda **_: source
+        with pytest.raises(ResponseValidationError):
+            _client(create_app(service=service)).get("/api/v1/report/full?account=alice")
+        assert source["distribution"] is raw
+    assert _project_v1_full_report(None) is None
+    failed = {"success": False, "error": "missing FX confirmation"}
+    assert _project_v1_full_report(failed) is failed
+
+
+def test_full_report_errors_and_loopback_boundary():
+    service = FakePortfolioService()
+    service.full_report = lambda **_: {"success": False, "error": "missing FX confirmation"}
+    client = _client(create_app(service=service))
+    for query, status in (("?account=alice", 503), ("", 422),
+                          ("?account=alice&price_timeout=0", 422),
+                          ("?account=alice&price_timeout=301", 422)):
+        response = client.get("/api/v1/report/full" + query)
+        assert response.status_code == status
+        assert response.headers["x-pm-api-version"] == "portfolio.api.v1"
+        assert response.json()["success"] is False
+    external = TestClient(create_app(service=service), client=("203.0.113.1", 50000))
+    assert external.get("/api/v1/report/full?account=alice").status_code == 403

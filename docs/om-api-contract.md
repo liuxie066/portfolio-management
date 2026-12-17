@@ -38,6 +38,13 @@ OM owns reservation and bank-flow matching; PM owns external cash-flow facts.
   and creates the PR manually. Contract distribution never auto-merges,
   releases, or deploys.
 
+`GET /api/v1/report/full?account=...` projects the internal distribution rows
+into `distribution: {"by_type": [...]}` at the HTTP boundary, preserving row
+values and order. An empty distribution is `{"by_type": []}`. The deprecated
+`GET /report/full` alias and internal report services keep the array shape.
+Malformed successful distributions fail response validation rather than becoming
+empty data. Business failures retain the standard V1 error envelope.
+
 `/analysis/cash-facts` is intentionally absent from V1. Until its financial
 semantics are implemented in a separate PM work unit, OM must report
 `portfolio_cash_facts_not_onboarded` without calling a placeholder endpoint.

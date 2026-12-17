@@ -305,6 +305,20 @@ def _is_v1(request: Request) -> bool:
     return request.url.path.startswith("/api/v1/")
 
 
+def _project_v1_full_report(result: Any) -> Any:
+    """Project internal distribution rows onto the frozen V1 object contract."""
+    if not isinstance(result, dict) or result.get("success") is False:
+        return result
+    raw_distribution = result.get("distribution")
+    if isinstance(raw_distribution, list) and all(isinstance(row, dict) for row in raw_distribution):
+        return {**result, "distribution": {"by_type": list(raw_distribution)}}
+    if isinstance(raw_distribution, dict):
+        rows = raw_distribution.get("by_type")
+        if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+            return {**result, "distribution": {**raw_distribution, "by_type": list(rows)}}
+    return {**result, "distribution": None}
+
+
 def _public_result(
     request: Request,
     result: Any,
@@ -946,9 +960,12 @@ def create_app(
         account: str = Query(...),
         price_timeout: int = Query(30, ge=1, le=300),
     ):
+        result = _service(request).full_report(account=account, price_timeout=price_timeout)
+        if _is_v1(request):
+            result = _project_v1_full_report(result)
         return _public_result(
             request,
-            _service(request).full_report(account=account, price_timeout=price_timeout),
+            result,
             dataset_ids=(
                 "pm.holdings_quantity",
                 "pm.cash_aggregate",

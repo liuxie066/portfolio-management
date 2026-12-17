@@ -4786,10 +4786,6 @@ def verify_l2_parity(
             "expected_status": 200,
             "expect_v1_header": True,
             "expect_success": True,
-            "known_baseline_contract_note": (
-                "Baseline FullReportResponse.distribution declares dict[str, Any] while "
-                "ReportQueryService.full_report() returns list; contract owner must align."
-            ),
         },
         {
             "id": "08b_report_full_payload",
