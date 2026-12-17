@@ -662,11 +662,10 @@ def test_all_13_om_v1_routes_and_dual_scenario_nav_parity(
     assert full_parity["shadow"]["fx_diff_count"] == 0
     assert full_parity["l2"]["nav_diffs"] == []
 
-    # Every operational V1 route (12/13) + /report/full payload + 202/400/422/503 + sync confirm must pass strictly!
+    # Every operational V1 route (13/13) + /report/full payload + 202/400/422/503 + sync confirm must pass strictly!
     summary = full_parity["l2"]["route_summary"]
+    assert len({r["url"].split("?")[0] for r in summary.values() if r["url"].startswith("/api/v1/")}) == 13
     for cid, info in summary.items():
-        if cid == "08a_report_full_v1":
-            continue
         assert info["passed"] is True, f"route {cid} failed: {info}"
         assert info["feishu_status"] == info["expected_status"]
         assert info["sqlite_status"] == info["expected_status"]
@@ -674,7 +673,9 @@ def test_all_13_om_v1_routes_and_dual_scenario_nav_parity(
             assert info["feishu_api_version"] == PM_API_VERSION
             assert info["sqlite_api_version"] == PM_API_VERSION
 
-    # Explicit status checks for key routes that previously hid behind dual 400/500
+    # Explicit status checks for all key routes including 08a_report_full_v1
+    assert summary["08a_report_full_v1"]["feishu_status"] == 200
+    assert summary["08a_report_full_v1"]["sqlite_status"] == 200
     assert summary["11a_futu_holdings_sync_dry_run"]["feishu_status"] == 200
     assert summary["11b_futu_holdings_sync_confirm_isolated"]["feishu_status"] == 200
     assert summary["12a_futu_durable_refresh_req"]["feishu_status"] == 202
@@ -685,15 +686,13 @@ def test_all_13_om_v1_routes_and_dual_scenario_nav_parity(
     assert summary["13a_futu_legacy_refresh_req"]["feishu_status"] == 202
     assert summary["13b_futu_legacy_refresh_invalid_422"]["feishu_status"] == 422
 
-    # Unmodified baseline /api/v1/report/full returns 500 (FullReportResponse.distribution expects dict,
-    # ReportQueryService returns list) -> gate MUST NOT pass dual 500 silently!
-    assert full_parity["l2"]["failed_case_ids"] == ["08a_report_full_v1"]
-    assert full_parity["l2"]["ok"] is False
-    assert full_parity["ok"] is False
-    assert len(full_parity["l2"]["baseline_blockers"]) == 1
-    assert full_parity["l2"]["baseline_blockers"][0]["case_id"] == "08a_report_full_v1"
-    assert summary["08a_report_full_v1"]["feishu_status"] == 500
-    assert summary["08a_report_full_v1"]["sqlite_status"] == 500
+    # All 13 OM V1 routes (including /api/v1/report/full) pass with zero diffs and zero baseline blockers!
+    assert full_parity["l2"]["failed_case_ids"] == []
+    assert full_parity["l2"]["baseline_blockers"] == []
+    assert full_parity["l2"]["route_diffs"] == []
+    assert full_parity["l2"]["verified_case_count"] == full_parity["l2"]["route_case_count"] == 25
+    assert full_parity["l2"]["ok"] is True
+    assert full_parity["ok"] is True
 
     # Explicitly assert Scenario A skipped_existing_nav and Scenario B non-skipped real NAV calculation!
     sc_a = full_parity["l2"]["nav_scenarios"]["sqlite"]["scenario_a_existing_final"]
@@ -761,12 +760,22 @@ def test_om_v1_non_futu_valuation_evidence_preserves_legacy_alias_and_no_unknown
     assert "storage_backend" not in acc_body
     assert acc_body["accounts"] == ["hb", "lx"]
 
-    # 3. /report/full preserves null for unpriced top_holdings & no weights when unpriced
+    # 3. /api/v1/report/full returns 200 with object distribution={"by_type": legacy_list}, /report/full keeps list, and unpriced rows preserve null
+    v1_rep_resp = client.get("/api/v1/report/full?account=hb")
+    assert v1_rep_resp.status_code == 200
+    assert v1_rep_resp.headers.get("X-PM-API-Version") == PM_API_VERSION
+    v1_rep_body = v1_rep_resp.json()
+    assert "storage_backend" not in v1_rep_body
+    assert v1_rep_body["success"] is True
+    assert isinstance(v1_rep_body["distribution"], dict)
+    assert isinstance(v1_rep_body["top_holdings"], list)
+
     rep_resp = client.get("/report/full?account=hb")
     assert rep_resp.status_code == 200
     rep_body = rep_resp.json()
     assert "storage_backend" not in rep_body
-    unpriced_rows = [row for row in rep_body["top_holdings"] if row.get("code") == "MISSING_PX"]
+    assert v1_rep_body["distribution"] == {"by_type": rep_body["distribution"]}
+    unpriced_rows = [row for row in v1_rep_body["top_holdings"] if row.get("code") == "MISSING_PX"]
     assert len(unpriced_rows) == 1
     assert unpriced_rows[0]["market_value"] is None
     assert unpriced_rows[0]["weight"] is None
@@ -943,7 +952,6 @@ def test_finding06_cli_full_parity_check_preserves_feishu_storage_through_l1_sha
     """Finding 06: both CLIs must resolve FeishuStorage once and pass it through L1, shadow, and L2."""
     from scripts import migrate_feishu_to_sqlite as standalone_cli
     from scripts import pm as pm_cli
-    from src.app.report_query_service import ReportQueryService
 
     data_dir, effects_path, op_path, staging_sqlite, feishu_storage = _seed_complete_parity_env(
         tmp_path,
@@ -960,17 +968,6 @@ def test_finding06_cli_full_parity_check_preserves_feishu_storage_through_l1_sha
         "from_config",
         classmethod(lambda cls: BusinessCalendarService(holidays=())),
     )
-
-    # Simulate contract-aligned dict distribution so full 13/13 CLI exit code 0 is also verified
-    orig_full_report = ReportQueryService.full_report
-
-    def _dict_dist_full_report(self, *args: Any, **kwargs: Any):
-        res = orig_full_report(self, *args, **kwargs)
-        if isinstance(res, dict) and isinstance(res.get("distribution"), list):
-            res = {**res, "distribution": {"by_type": res["distribution"]}}
-        return res
-
-    monkeypatch.setattr(ReportQueryService, "full_report", _dict_dist_full_report)
 
     # 1. pm storage parity-check full L1 + shadow + L2 with --shadow-effects-out
     shadow_out_1 = tmp_path / "cli_pm_shadow.sqlite3"
@@ -1118,7 +1115,6 @@ def test_finding08_l2_gate_rejects_dual_400_reordered_source_rows_and_inconsiste
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Finding 08: L2 gate must reject dual 400 where 202 expected, reordered source_rows, and inconsistent batch fetched_at."""
-    from src.app.report_query_service import ReportQueryService
     from src.maintenance.sqlite_migration import _validate_and_normalize_http_payload
 
     # 1. Missing trd_market -> dual 400 on 12a/12b MUST fail (never accepted as green!)
@@ -1146,22 +1142,13 @@ def test_finding08_l2_gate_rejects_dual_400_reordered_source_rows_and_inconsiste
     assert "12b_futu_durable_refresh_dup" in l2_bad_profile["failed_case_ids"]
     assert l2_bad_profile["route_summary"]["12a_futu_durable_refresh_req"]["feishu_status"] == 400
 
-    # 2. When /api/v1/report/full returns valid dict distribution, ALL 13/13 V1 routes pass with 0 diffs!
+    # 2. Real unpatched /api/v1/report/full passes ALL 13/13 V1 routes with 0 diffs!
     sub2 = tmp_path / "all_13_valid"
     data_dir_2, eff_2, op_2, staging_2, fs_2 = _seed_complete_parity_env(
         sub2,
         monkeypatch,
         include_trd_market=True,
     )
-    orig_full_report = ReportQueryService.full_report
-
-    def _dict_dist_full_report(self, *args: Any, **kwargs: Any):
-        res = orig_full_report(self, *args, **kwargs)
-        if isinstance(res, dict) and isinstance(res.get("distribution"), list):
-            res = {**res, "distribution": {"by_type": res["distribution"]}}
-        return res
-
-    monkeypatch.setattr(ReportQueryService, "full_report", _dict_dist_full_report)
     l2_all_ok = verify_l2_parity(
         feishu_storage=fs_2,
         sqlite_path=staging_2,
@@ -1225,7 +1212,6 @@ def test_finding09_single_seed_frozen_prices_and_isolated_sync_provider(
     """Finding 09: single pre-cloned seed resists mid-run live writes, prices/FX stay frozen, and real FutuBalanceSyncService is never called."""
     from src.app.futu_balance_sync_service import FutuBalanceSyncService
     from src.app.futu_sync_evidence import FutuSyncEvidenceStore
-    from src.app.report_query_service import ReportQueryService
 
     data_dir, effects_path, op_path, staging_sqlite, feishu_storage = _seed_complete_parity_env(
         tmp_path,
@@ -1238,17 +1224,6 @@ def test_finding09_single_seed_frozen_prices_and_isolated_sync_provider(
         raise AssertionError("L2 parity MUST NEVER invoke real FutuBalanceSyncService.sync_portfolio")
 
     monkeypatch.setattr(FutuBalanceSyncService, "sync_portfolio", _forbid_real_futu_sync)
-
-    # Align full_report dict distribution so we can assert overall ok=True across all 13 routes
-    orig_full_report = ReportQueryService.full_report
-
-    def _dict_dist_full_report(self, *args: Any, **kwargs: Any):
-        res = orig_full_report(self, *args, **kwargs)
-        if isinstance(res, dict) and isinstance(res.get("distribution"), list):
-            res = {**res, "distribution": {"by_type": res["distribution"]}}
-        return res
-
-    monkeypatch.setattr(ReportQueryService, "full_report", _dict_dist_full_report)
 
     # Mutate live data_dir & live operation_state DB DURING Feishu backend run (between Feishu and SQLite)!
     mutated = {"done": False}
@@ -1326,7 +1301,6 @@ def test_r05_l2_freezes_shared_calendar_and_rejects_closed_or_unknown_calculable
     """R05: L2 must freeze one shared calendar snapshot, reject closed/unknown Scenario B days, and diff calendar."""
     from datetime import date as _date
     from src.app.daily_nav_job_service import DailyNavJobService
-    from src.app.report_query_service import ReportQueryService
     from src.maintenance.sqlite_migration import MigrationError
 
     data_dir, effects_path, op_path, staging_sqlite, feishu_storage = _seed_complete_parity_env(
@@ -1334,16 +1308,6 @@ def test_r05_l2_freezes_shared_calendar_and_rejects_closed_or_unknown_calculable
         monkeypatch,
         include_trd_market=True,
     )
-
-    orig_full_report = ReportQueryService.full_report
-
-    def _dict_dist_full_report(self, *args: Any, **kwargs: Any):
-        res = orig_full_report(self, *args, **kwargs)
-        if isinstance(res, dict) and isinstance(res.get("distribution"), list):
-            res = {**res, "distribution": {"by_type": res["distribution"]}}
-        return res
-
-    monkeypatch.setattr(ReportQueryService, "full_report", _dict_dist_full_report)
 
     # 1. Counting/flipping calendar: 2026-01-16 returns OPEN on call 1, CLOSED on call 2+.
     #    Frozen shared calendar MUST query each date at most ONCE so both backends see identical open day!
@@ -1476,3 +1440,130 @@ def test_r05_l2_freezes_shared_calendar_and_rejects_closed_or_unknown_calculable
     )
     assert l2_div["ok"] is False
     assert l2_div["nav_diff_count"] >= 1
+
+
+def test_om_v1_report_full_dual_backend_parity_multi_currency_and_empty_account(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Real unpatched Feishu vs SQLite HTTP parity for /api/v1/report/full on non-empty multi-currency & empty accounts."""
+    data_dir, _eff, op_path, staging_sqlite, feishu_storage = _seed_complete_parity_env(
+        tmp_path,
+        monkeypatch,
+        include_trd_market=True,
+    )
+    monkeypatch.setenv("PM_DATA_DIR", str(data_dir))
+    sqlite_storage = SqliteStorage(db_path=staging_sqlite, data_dir=data_dir)
+    frozen_prices = _FrozenPriceFetcher()
+    monkeypatch.setattr("src.price_fetcher.PriceFetcher", lambda *_a, **_kw: frozen_prices)
+    op_store = OperationStateStore(db_path=op_path, data_dir=data_dir)
+
+    feishu_svc = PortfolioService(
+        storage=feishu_storage,
+        portfolio=PortfolioManager(feishu_storage, price_fetcher=frozen_prices),
+        price_fetcher=frozen_prices,
+        operation_state_store=op_store,
+        default_account="lx",
+    )
+    sqlite_svc = PortfolioService(
+        storage=sqlite_storage,
+        portfolio=PortfolioManager(sqlite_storage, price_fetcher=frozen_prices),
+        price_fetcher=frozen_prices,
+        operation_state_store=op_store,
+        default_account="lx",
+    )
+    feishu_client = TestClient(create_app(service=feishu_svc), client=("127.0.0.1", 50000))
+    sqlite_client = TestClient(create_app(service=sqlite_svc), client=("127.0.0.1", 50000))
+
+    def _strip_volatile(payload: Dict[str, Any]) -> Dict[str, Any]:
+        cleaned = dict(payload)
+        cleaned.pop("generated_at", None)
+        cleaned.pop("retrieved_at_utc", None)
+        return cleaned
+
+    # 1. Non-empty multi-currency / multi-category account (lx: CN A-stock + US stock + CNY cash)
+    f_resp = feishu_client.get("/api/v1/report/full", params={"account": "lx"})
+    s_resp = sqlite_client.get("/api/v1/report/full", params={"account": "lx"})
+    assert f_resp.status_code == 200
+    assert s_resp.status_code == 200
+    assert f_resp.headers.get("X-PM-API-Version") == PM_API_VERSION
+    assert s_resp.headers.get("X-PM-API-Version") == PM_API_VERSION
+    f_body = f_resp.json()
+    s_body = s_resp.json()
+    assert f_body["success"] is True
+    assert isinstance(f_body["generated_at"], str) and f_body["generated_at"]
+    assert isinstance(f_body["overview"], dict)
+    assert isinstance(f_body["returns"], dict)
+    assert isinstance(f_body["top_holdings"], list) and len(f_body["top_holdings"]) > 0
+    assert isinstance(f_body["distribution"], dict) and len(f_body["distribution"]["by_type"]) >= 2
+    assert all(
+        isinstance(item, dict) and {"type", "value", "ratio"} <= set(item)
+        for item in f_body["distribution"]["by_type"]
+    )
+    assert _strip_volatile(f_body) == _strip_volatile(s_body)
+
+    # 2. Empty account (no holdings, no NAV) on both backends
+    fe_resp = feishu_client.get("/api/v1/report/full", params={"account": "empty_acc"})
+    se_resp = sqlite_client.get("/api/v1/report/full", params={"account": "empty_acc"})
+    assert fe_resp.status_code == 200
+    assert se_resp.status_code == 200
+    assert fe_resp.headers.get("X-PM-API-Version") == PM_API_VERSION
+    assert se_resp.headers.get("X-PM-API-Version") == PM_API_VERSION
+    fe_body = fe_resp.json()
+    se_body = se_resp.json()
+    assert fe_body["success"] is True
+    assert fe_body["distribution"] == {"by_type": []}
+    assert fe_body["top_holdings"] == []
+    assert fe_body["overview"]["total_value"] == 0
+    assert "nav" not in fe_body
+    assert _strip_volatile(fe_body) == _strip_volatile(se_body)
+
+    # Both actual backends retain the legacy array and missing-price nulls.
+    missing = _build_parity_dataset(include_unpriced=True)["holdings"][-1]
+    feishu_storage.client.tables["holdings"].append(missing)
+    from src.models import AssetType, Holding
+    sqlite_storage.upsert_holding(Holding(
+        asset_id="MISSING_PX", asset_name="缺价标的", asset_type=AssetType.A_STOCK,
+        account="hb", quantity=100, currency="CNY", broker="招行",
+    ))
+    for account in ("lx", "hb", "empty_acc"):
+        canonical = []
+        for client in (feishu_client, sqlite_client):
+            v1 = client.get("/api/v1/report/full", params={"account": account})
+            legacy = client.get("/report/full", params={"account": account})
+            assert v1.status_code == legacy.status_code == 200
+            assert v1.json()["distribution"] == {"by_type": legacy.json()["distribution"]}
+            if account == "hb":
+                for body in (v1.json(), legacy.json()):
+                    row = next(r for r in body["top_holdings"] if r["code"] == "MISSING_PX")
+                    assert row["market_value"] is None
+                    assert row["weight"] is None
+            canonical.append(_strip_volatile(v1.json()))
+        assert canonical[0] == canonical[1]
+
+
+def test_full_report_dual_500_is_a_parity_failure(tmp_path, monkeypatch):
+    from starlette.responses import JSONResponse
+    from src.service import http
+    data_dir, effects, operation, staging, storage = _seed_complete_parity_env(tmp_path, monkeypatch)
+    original = http._public_result
+
+    def fail_full_report(request, result, **kwargs):
+        if request.url.path == "/api/v1/report/full":
+            return JSONResponse(status_code=500, content={"error": "synthetic dual failure"})
+        return original(request, result, **kwargs)
+
+    monkeypatch.setattr(http, "_public_result", fail_full_report)
+    result = verify_l2_parity(
+        feishu_storage=storage, sqlite_path=staging, accounts=["lx", "hb"],
+        as_of_month="2026-01", price_fetcher=_FrozenPriceFetcher(),
+        calendar=BusinessCalendarService(holidays=()), data_dir=data_dir,
+        effects_db_path=effects, operation_db_path=operation,
+        existing_nav_date="2026-01-15", calculable_nav_date="2026-01-16",
+        futu_sync_service_factory=lambda _s, _a: _StubFutuSyncService(),
+    )
+    assert result["ok"] is False
+    assert "08a_report_full_v1" in result["failed_case_ids"]
+    assert result["route_diffs"]
+    for backend in ("feishu_status", "sqlite_status"):
+        assert result["route_summary"]["08a_report_full_v1"][backend] == 500
