@@ -48,15 +48,26 @@ def deployment(tmp_path, monkeypatch):
     for path in locks:
         Path(path).touch()
     monkeypatch.setattr(units, "JOB_LOCKS", locks)
+    optional_locks = (str(tmp_path / "optional-sqlite-backup.lock"),)
+    monkeypatch.setattr(units, "OPTIONAL_JOB_LOCKS", optional_locks)
+    assert all(
+        Path(path).is_relative_to(tmp_path)
+        for path in (*units.JOB_LOCKS, *units.OPTIONAL_JOB_LOCKS)
+    )
     proc = tmp_path / "proc"
     proc.mkdir()
     monkeypatch.setattr(upgrade, "_PROC_ROOT", proc)
     calls, forbidden = [], []
     case = SimpleNamespace(old=old, previous=previous, target=target, future=future, releases=releases,
                            current=current, config=config, runtime=runtime, proc=proc,
+                           locks=locks, optional_locks=optional_locks,
                            calls=calls, forbidden=forbidden, failure=None, fail_once=False,
                            stale_preflight=False, missing_preflight=False, invocation="before",
-                           jobs_busy=False, unit_exec={}, timers={u: "active" for u in units.TIMERS})
+                           jobs_busy=False, optional_installed=False, optional_job_busy=False,
+                           unit_exec={},
+                           timers={u: "active" for u in units.TIMERS},
+                           optional_timers={u: "inactive" for u in units.OPTIONAL_TIMERS},
+                           optional_timer_file_states={u: "disabled" for u in units.OPTIONAL_TIMERS})
     case.timers[units.TIMERS[-1]] = "inactive"
 
     def process_paths(target_path):
@@ -90,6 +101,15 @@ def deployment(tmp_path, monkeypatch):
                 unit = names[0]
                 if "--property=InvocationID" in names:
                     return result(command, case.invocation)
+                if unit in (*units.OPTIONAL_TIMERS, *units.OPTIONAL_JOBS):
+                    if not case.optional_installed:
+                        return result(command, "LoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\nUnitFileState=\nWorkingDirectory=\nExecStart=\n")
+                    active = case.optional_timers[unit] if unit in units.OPTIONAL_TIMERS else ("active" if case.optional_job_busy else "inactive")
+                    unit_file_state = case.optional_timer_file_states.get(unit, "disabled") if unit in units.OPTIONAL_TIMERS else "static"
+                    state = {"LoadState": "loaded", "ActiveState": active, "SubState": "waiting" if unit in units.OPTIONAL_TIMERS else "dead",
+                             "MainPID": "0", "UnitFileState": unit_file_state,
+                             "WorkingDirectory": str(current), "ExecStart": case.unit_exec.get(unit, str(current / "scripts/portfolio_scheduled_job.sh") + " sqlite-backup")}
+                    return result(command, "\n".join(k + "=" + v for k, v in state.items()))
                 active = case.timers[unit] if unit in units.TIMERS else "active" if unit in units.SERVICES else "active" if case.jobs_busy else "inactive"
                 script = "scripts/serve.py" if unit == units.API_SERVICE_NAME else "scripts/pm.py"
                 state = {"LoadState": "loaded", "ActiveState": active, "SubState": "running" if unit in units.SERVICES else "waiting",
@@ -98,7 +118,7 @@ def deployment(tmp_path, monkeypatch):
                          "WorkingDirectory": str(current), "ExecStart": case.unit_exec.get(unit, str(current / ".venv/bin/python") + " " + str(current / script))}
                 return result(command, "\n".join(k + "=" + v for k, v in state.items()))
             if action in {"start", "stop"}:
-                assert set(names) <= {*units.TIMERS, *units.SERVICES, units.FEISHU_PREFLIGHT_SERVICE_NAME}
+                assert set(names) <= {*units.TIMERS, *units.OPTIONAL_TIMERS, *units.SERVICES, units.FEISHU_PREFLIGHT_SERVICE_NAME}
                 if (case.failure == "restart" and unit_or_worker(names) and action == "start"
                         and current.resolve() == target and not case.fail_once):
                     case.fail_once = True
@@ -108,6 +128,10 @@ def deployment(tmp_path, monkeypatch):
                         if case.failure == "timer" and action == "start" and current.resolve() == target:
                             return result(command, code=1)
                         case.timers[unit] = "active" if action == "start" else "inactive"
+                    elif unit in units.OPTIONAL_TIMERS:
+                        if case.failure == "timer" and action == "start" and current.resolve() == target:
+                            return result(command, code=1)
+                        case.optional_timers[unit] = "active" if action == "start" else "inactive"
                 if units.FEISHU_PREFLIGHT_SERVICE_NAME in names and not case.stale_preflight:
                     case.invocation = "new-" + current.resolve().name
                 if unit_or_worker(names) and action == "start":
@@ -494,3 +518,161 @@ def test_later_health_success_cannot_reuse_stale_process_identity(deployment, mo
     assert result["timers_restored"] and result["rollback_acceptance"]["ok"]
     assert len(attempts) == 1
     assert case.current.resolve() == case.previous
+
+
+def test_legacy_feishu_host_without_optional_backup_unit_or_lock_upgrades_cleanly(
+    deployment,
+    tmp_path,
+    monkeypatch,
+):
+    c = deployment
+    missing_backup_lock = tmp_path / "missing-sqlite-backup.lock"
+    monkeypatch.setattr(units, "OPTIONAL_JOB_LOCKS", (str(missing_backup_lock),))
+    c.optional_installed = False
+
+    preview = c.preview()
+    assert preview["plan"]["units"][units.SQLITE_BACKUP_TIMER_NAME]["installed"] is False
+    assert preview["plan"]["units"][units.SQLITE_BACKUP_SERVICE_NAME]["installed"] is False
+    result = c.apply(preview["plan_sha256"])
+
+    assert result["success"] is True and result["status"] == "upgraded"
+    assert result["timers_restored"] is True
+    assert c.current.resolve() == c.target
+    assert not missing_backup_lock.exists()
+
+
+def test_installed_unrun_optional_backup_unit_without_lock_upgrades_without_creating_lock(
+    deployment,
+    tmp_path,
+    monkeypatch,
+):
+    c = deployment
+    missing_backup_lock = tmp_path / "never-run-sqlite-backup.lock"
+    monkeypatch.setattr(units, "OPTIONAL_JOB_LOCKS", (str(missing_backup_lock),))
+    c.optional_installed = True
+    c.optional_timers[units.SQLITE_BACKUP_TIMER_NAME] = "inactive"
+    c.optional_timer_file_states[units.SQLITE_BACKUP_TIMER_NAME] = "disabled"
+
+    preview = c.preview()
+    assert preview["plan"]["units"][units.SQLITE_BACKUP_TIMER_NAME]["installed"] is True
+    result = c.apply(preview["plan_sha256"])
+
+    assert result["success"] is True and result["status"] == "upgraded"
+    assert result["timers_restored"] is True
+    assert c.optional_timers[units.SQLITE_BACKUP_TIMER_NAME] == "inactive"
+    assert not missing_backup_lock.exists()
+
+
+def test_installed_active_optional_backup_timer_is_paused_and_restored(
+    deployment,
+    tmp_path,
+    monkeypatch,
+):
+    c = deployment
+    backup_lock = tmp_path / "sqlite-backup.lock"
+    backup_lock.touch()
+    monkeypatch.setattr(units, "OPTIONAL_JOB_LOCKS", (str(backup_lock),))
+    c.optional_installed = True
+    c.optional_timers[units.SQLITE_BACKUP_TIMER_NAME] = "active"
+    c.optional_timer_file_states[units.SQLITE_BACKUP_TIMER_NAME] = "enabled"
+
+    preview = c.preview()
+    result = c.apply(preview["plan_sha256"])
+
+    assert result["success"] is True and result["status"] == "upgraded"
+    assert result["timers_restored"] is True
+    assert c.optional_timers[units.SQLITE_BACKUP_TIMER_NAME] == "active"
+    assert any(
+        cmd[:2] == ["systemctl", "stop"] and units.SQLITE_BACKUP_TIMER_NAME in cmd[2:]
+        for cmd in c.calls
+    )
+    assert any(
+        cmd[:2] == ["systemctl", "start"] and units.SQLITE_BACKUP_TIMER_NAME in cmd[2:]
+        for cmd in c.calls
+    )
+
+
+def test_busy_optional_backup_job_blocks_upgrade_and_restores_all_active_timers(
+    deployment,
+    tmp_path,
+    monkeypatch,
+):
+    c = deployment
+    missing_backup_lock = tmp_path / "busy-job-no-lock.lock"
+    monkeypatch.setattr(units, "OPTIONAL_JOB_LOCKS", (str(missing_backup_lock),))
+    c.optional_installed = True
+    c.optional_timers[units.SQLITE_BACKUP_TIMER_NAME] = "active"
+    c.optional_timer_file_states[units.SQLITE_BACKUP_TIMER_NAME] = "enabled"
+    c.optional_job_busy = True
+
+    preview = c.preview()
+    result = c.apply(preview["plan_sha256"])
+
+    assert result["success"] is False
+    assert result["timers_restored"] is True
+    assert c.current.resolve() == c.previous
+    assert c.old.is_dir()
+    assert c.optional_timers[units.SQLITE_BACKUP_TIMER_NAME] == "active"
+    assert not any(
+        unit_or_worker(cmd[2:]) and cmd[:2] == ["systemctl", "stop"]
+        for cmd in c.calls
+    )
+
+
+def test_held_optional_backup_lock_blocks_upgrade_and_restores_all_active_timers(
+    deployment,
+    tmp_path,
+    monkeypatch,
+):
+    import fcntl
+
+    c = deployment
+    backup_lock = tmp_path / "held-sqlite-backup.lock"
+    backup_lock.touch()
+    monkeypatch.setattr(units, "OPTIONAL_JOB_LOCKS", (str(backup_lock),))
+    c.optional_installed = True
+    c.optional_timers[units.SQLITE_BACKUP_TIMER_NAME] = "active"
+    c.optional_timer_file_states[units.SQLITE_BACKUP_TIMER_NAME] = "enabled"
+
+    preview = c.preview()
+    with backup_lock.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = c.apply(preview["plan_sha256"])
+
+    assert result["success"] is False
+    assert result["timers_restored"] is True
+    assert c.current.resolve() == c.previous
+    assert c.old.is_dir()
+    assert c.optional_timers[units.SQLITE_BACKUP_TIMER_NAME] == "active"
+    assert not any(
+        unit_or_worker(cmd[2:]) and cmd[:2] == ["systemctl", "stop"]
+        for cmd in c.calls
+    )
+
+
+def test_deployment_fixture_isolates_all_job_and_optional_locks_inside_tmp_path(
+    deployment,
+    tmp_path,
+    monkeypatch,
+):
+    c = deployment
+    opened_paths: list[Path] = []
+    real_locked = upgrade._locked
+
+    def _recording_locked(stack, path, *, create=False, optional=False):
+        resolved = Path(path)
+        opened_paths.append(resolved)
+        assert resolved.is_relative_to(tmp_path), f"lock escaped tmp_path: {resolved}"
+        return real_locked(stack, path, create=create, optional=optional)
+
+    monkeypatch.setattr(upgrade, "_locked", _recording_locked)
+    assert all(Path(p).is_relative_to(tmp_path) for p in (*units.JOB_LOCKS, *units.OPTIONAL_JOB_LOCKS))
+    assert all(not Path(p).exists() for p in units.OPTIONAL_JOB_LOCKS)
+
+    preview = c.preview()
+    result = c.apply(preview["plan_sha256"])
+
+    assert result["success"] is True
+    assert any(p == Path(c.optional_locks[0]) for p in opened_paths)
+    assert all(not str(p).startswith("/var/lock/") for p in opened_paths)
+    assert not Path(c.optional_locks[0]).exists()

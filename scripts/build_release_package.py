@@ -30,14 +30,18 @@ def build(root: Path, output_dir: Path, *, ref: str = "HEAD") -> tuple[Path, Pat
         "pm", "VERSION", "requirements.txt", "config.example.yaml",
         "scripts/install.sh", "scripts/pm.py", "scripts/serve.py",
         "scripts/install_linux.py", "scripts/install_macos.py",
+        "scripts/migrate_feishu_to_sqlite.py",
         "scripts/portfolio_scheduled_job.sh", "scripts/macos_preflight.sh",
         "scripts/publish_daily_report.py", "scripts/generate_daily_report_html.py",
-        "src/service/http.py", "docs/schema.md",
+        "src/service/http.py", "src/service/lynx_http.py", "src/service/auth.py",
+        "src/storage/sqlite/storage.py", "src/storage/sqlite/backup.py",
+        "docs/schema.md",
         "contracts/quality-monitoring/quality_status.v1.schema.json",
     }
     forbidden = {
         "AGENTS.md", "LESSONS.md", "scripts/publish_release.py",
         "scripts/build_release_package.py", "scripts/export_om_openapi.py",
+        "scripts/export_lynx_openapi.py",
         "scripts/om_api_contract_release.py", "scripts/generate_feishu_schema_docs.py",
     }
     development_prefixes = ("tests/", "docs/gateflow/", "docs/reviews/", "decisions/", ".")

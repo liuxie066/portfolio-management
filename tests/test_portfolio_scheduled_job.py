@@ -107,3 +107,63 @@ def test_morning_resume_preserves_the_confirmed_balance_capture(tmp_path):
     result, calls, _ = _run(tmp_path, "morning-resume")
     assert result.returncode == 0
     assert calls == ["daily-job --accounts lx,hb,sy --write --confirm --json --no-service|port=unset"]
+
+
+def test_sqlite_backup_mode_invokes_consistent_recovery_with_online_quiesce_defaults(tmp_path):
+    backup_root = tmp_path / "backups"
+    result, calls, _ = _run(
+        tmp_path,
+        "sqlite-backup",
+        env_update={"PM_BACKUP_DIR": str(backup_root)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert len(calls) == 1
+    cmd = calls[0].split("|", 1)[0]
+    assert cmd.startswith(
+        f"storage backup --mode consistent-recovery --out {backup_root}/consistent-recovery-"
+    )
+    assert "--quiesce-mode online --timeout 30 --json" in cmd
+
+
+def test_sqlite_backup_mode_respects_maintenance_quiesce_and_rejects_invalid_mode(tmp_path):
+    backup_root = tmp_path / "backups"
+    result, calls, _ = _run(
+        tmp_path,
+        "sqlite-backup",
+        env_update={
+            "PM_BACKUP_DIR": str(backup_root),
+            "PM_BACKUP_QUIESCE_MODE": "maintenance",
+            "PM_BACKUP_TIMEOUT": "45",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert len(calls) == 1
+    assert "--quiesce-mode maintenance --timeout 45 --json" in calls[0]
+
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    bad_result, bad_calls, _ = _run(
+        bad_dir,
+        "sqlite-backup",
+        env_update={"PM_BACKUP_QUIESCE_MODE": "invalid-mode"},
+    )
+    assert bad_result.returncode == 2
+    assert bad_calls == []
+    assert "unsupported PM_BACKUP_QUIESCE_MODE" in bad_result.stderr
+
+
+def test_sqlite_backup_mode_rejects_empty_uppercase_and_empty_timeout(tmp_path):
+    for idx, env_update in enumerate(
+        (
+            {"PM_BACKUP_QUIESCE_MODE": ""},
+            {"PM_BACKUP_QUIESCE_MODE": "MAINTENANCE"},
+            {"PM_BACKUP_QUIESCE_MODE": "ONLINE"},
+            {"PM_BACKUP_QUIESCE_MODE": " maintenance "},
+            {"PM_BACKUP_TIMEOUT": ""},
+        )
+    ):
+        case_dir = tmp_path / f"case-{idx}"
+        case_dir.mkdir()
+        result, calls, _ = _run(case_dir, "sqlite-backup", env_update=env_update)
+        assert result.returncode == 2, f"expected exit 2 for {env_update}, got {result.returncode}"
+        assert calls == []

@@ -22,12 +22,13 @@ flowchart TB
 
     subgraph Service["Service Boundary"]
         ServiceClient["src/service/client.py"]
-        HTTP["src/service/http.py"]
+        HTTP["src/service/http.py + lynx_http.py + auth.py<br/>loopback /api/v1/* + private /api/lynx/v1/*"]
         AppFacade["src/service/application.py<br/>PortfolioService"]
     end
 
     subgraph App["Application Layer"]
         Account["account_service.py"]
+        AccountGroups["account_group_service.py / manual_holding_service.py<br/>cash_flow_api_service.py / sync_status_service.py"]
         Read["portfolio_read_service.py"]
         DailyJob["daily_nav_job_service.py"]
         AccountNav["account_nav_recorder_service.py"]
@@ -44,6 +45,7 @@ flowchart TB
         NavCalc["nav_calculator.py"]
         Performance["domain/nav/performance.py"]
         HoldingsProjection["domain/report/holdings_projection.py"]
+        GroupAgg["domain/group_aggregation.py (80-digit Decimal)<br/>domain/broker_policy.py (NFKC policy)"]
         Payload["payload_normalizer.py"]
         Models["models.py / snapshot_models.py"]
     end
@@ -58,11 +60,13 @@ flowchart TB
 
     subgraph Storage["Storage"]
         StorageFactory["storage/{protocol,factory}.py<br/>PortfolioStorageProtocol + create_storage()"]
+        SqliteStorage["storage/sqlite/*<br/>portfolio.sqlite3 (WAL primary DB)"]
         FeishuStorage["feishu_storage.py"]
         Repos["feishu/repositories/*"]
         FeishuClient["feishu_client.py"]
         LocalCache["local_cache.py / .data"]
-        CashFlowStore["cash_flow_effects.sqlite3<br/>technical workflow state"]
+        CashFlowStore["cash_flow_effects.sqlite3 & pm_operation_state.sqlite3<br/>technical workflow state"]
+        QuiesceLock["locks/host-quiesce.lock<br/>LOCK_SH writers / LOCK_EX consistent-recovery"]
     end
 
     subgraph External["External"]
@@ -95,7 +99,10 @@ flowchart TB
     AppFacade --> FutuSync
     AppFacade --> FutuReceipt
     AppFacade --> StorageFactory
+    StorageFactory --> SqliteStorage
     StorageFactory --> FeishuStorage
+    SqliteStorage --> QuiesceLock
+    CashFlowStore --> QuiesceLock
     CLI --> CashFlow
 
     DailyJob --> AccountNav
@@ -201,35 +208,64 @@ artifacts only and returns `public_url=null` with
 
 ## Storage Boundaries
 
-Feishu Bitable is the production source of truth. Core tables:
+Storage access goes through `PortfolioStorageProtocol` and `create_storage()`
+(`src/storage/{protocol,factory}.py`), supporting two backends controlled by
+`storage.backend`:
 
-- `holdings`
-- `cash_flow`
-- `nav_history`
-- `holdings_snapshot`
+- **`sqlite` (`src/storage/sqlite/*`)**: local WAL SQLite primary database
+  (`portfolio.sqlite3`, mode `0600`) with single-transaction atomic NAV +
+  `holdings_snapshot` persistence, `effect_apply_receipts` (with unique Futu
+  posting guard), `accounts`, `account_groups` / `account_group_members`, and
+  `holding_audit_log`. Ordinary startup never silently creates a missing DB;
+  cold start uses `pm storage init --backend sqlite --cutover-date YYYY-MM-DD --confirm`.
+- **`feishu` (`src/feishu_storage.py`, `src/feishu/repositories/*`)**: legacy
+  default and migration read source. Core tables remain `holdings`, `cash_flow`,
+  `nav_history`, and `holdings_snapshot`; optional tables are `transactions`
+  (legacy read-only archive), `compensation_tasks`, and `schema_version`.
+  Feishu Bitable-only entrypoints (`events`, `holdings changes`, `migrate_schema`)
+  reject `storage.backend: sqlite` with `FEISHU_BACKEND_REQUIRED`.
 
-Optional capability tables:
+All SQLite, workflow-DB, evidence, and direct-CLI writers acquire
+`${PM_DATA_DIR}/locks/host-quiesce.lock` (`LOCK_SH`), while consistent recovery
+backups (`pm storage backup --mode consistent-recovery`) acquire `LOCK_EX`
+across the three SQLite databases (`portfolio.sqlite3`,
+`cash_flow_effects.sqlite3`, `pm_operation_state.sqlite3`), local evidence
+directories (`futu_sync_receipts/`, `nav_valuation_evidence/`,
+`compensation_tasks.jsonl`), and external `FUTU_MMF_FUNDING_DIR` digests.
 
-- `transactions` (legacy read-only archive; no active product writer)
-- `compensation_tasks`
-- `schema_version`
+## HTTP Listener & Auth Isolation
 
-Table-level logic belongs in repositories under `src/feishu/repositories/*`.
-The mixins under `src/feishu/*` are thin `FeishuStorage` method facades.
+`scripts/serve.py` runs a single Uvicorn process with `proxy_headers=False` and
+`forwarded_allow_ips=[]`:
+
+- Primary loopback socket (`127.0.0.1:8765`): serves same-host OM `/api/v1/*`,
+  `/health`, `/quality/status`, CLI routes, and loopback-only
+  `/internal/backup-quiesce/*`.
+- Optional private/Tailscale socket (`service.lynx_api.enabled: true`): serves
+  only `/api/lynx/v1/*` with CIDR allowlisting, constant-time Bearer token auth
+  (`pm-lynx-api-token` / optional read & rotation credentials), and route-level
+  `read`/`write` scopes. Non-loopback requests to any non-Lynx route always
+  return `403 LOOPBACK_ONLY_ROUTE`.
 
 ## Current Risks
 
-- Feishu is the only production backend; there is no full offline write mode.
-- Schema changes are still managed by docs and checks, not automatic migration.
+- Cross-database coordination between `portfolio.sqlite3` and the two workflow
+  SQLite databases (`cash_flow_effects.sqlite3`, `pm_operation_state.sqlite3`)
+  is not a single multi-file transaction; deterministic recovery relies on
+  `effect_apply_receipts`, `host-quiesce.lock`, and `pm cash-flow effects recover`.
+- Under `storage.backend: feishu`, cross-table writes remain non-transactional
+  and schema changes stay doc/check-driven.
 - Some historical Python API tests still instantiate `PortfolioSkill`; keep that
   path covered but do not grow it.
-- Cross-table writes are not database-transactional; compensation and audit
-  surfaces remain important.
+- Multi-account `account_groups` compute lossless 80-digit `Decimal` holdings
+  aggregation (`src/domain/group_aggregation.py`) and explicitly expose
+  `valuation_completeness` and `composite_nav_supported: false`; missing prices
+  or FX remain `null` rather than zero-filled.
 
 ## Next Architecture Priorities
 
 1. Keep shrinking compatibility behavior in `skill_api.py`.
-2. Add stronger schema version checks for Feishu tables.
-3. Improve structured run logs for scheduled daily NAV jobs.
-4. Add a local read-only backup/export path for recent holdings, NAV, and report
-   bundles.
+2. Execute the controlled production cutover from Feishu to SQLite under the
+   Phase 0–4 migration runbook (`docs/migrations.md`).
+3. Maintain zero OpenAPI drift for both OM (`contracts/om-api/v1.openapi.json`)
+   and Lynx (`contracts/lynx-api/v1.openapi.json`).

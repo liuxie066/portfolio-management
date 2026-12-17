@@ -1,8 +1,8 @@
 # portfolio-management
 
-基于飞书多维表的本地投资组合管理工具。核心目标是每天为一个或多个账户计算并记录 NAV，输出仓位分布，并保留可审计的持仓快照。
+面向个人与固定协作者的多账户投资组合管理工具，支持 **飞书多维表（`storage.backend: feishu`，兼容默认）** 与 **本地 WAL SQLite 主库（`storage.backend: sqlite`）** 双存储后端。核心目标是每天为一个或多个账户计算并记录独立份额法 NAV，输出仓位分布，并保留可审计的持仓快照。
 
-当前产品形态是 **CLI + 本地 HTTP 服务**。`skill_api.py` 只作为历史 Python/Skill 兼容 adapter，不再是主业务路径。
+当前产品形态是 **CLI + 本地 HTTP 服务**（同机 loopback `/api/v1/*` 供 OM 消费，可选私网 `/api/lynx/v1/*` 供 Lynx 前端通过 Bearer Token + CIDR 鉴权读写）。`skill_api.py` 只作为历史 Python/Skill 兼容 adapter，不再是主业务路径。
 
 ## 核心能力
 
@@ -234,11 +234,13 @@ NAV/校验读取不触发补全。币种按有来源的离线代码目录校验�
 仅 `updated_at` 变化且原完成证据齐全时，新审计版本保留完成状态，不重复影响现金。
 旧 pending 的恢复是单独的账户级精确计划维护操作，默认只读，不随扫描自动执行。
 
-生产 installer 生成四组独立 timer：周一至周六 `08:10 Asia/Shanghai` 先核对
+生产 installer 生成五组独立 timer：周一至周六 `08:10 Asia/Shanghai` 先核对
 lx/sy 的富途账户现金、货币基金和证券持仓，再单次执行
 `daily-job --accounts lx,hb,sy`；周一至周五 `17:10` 重复富途核对但不
 写 NAV；Cash Flow scanner 每 15 分钟运行一次；NAV 回执 dispatcher 每 5
-分钟重试本地 outbox。完整 Futu 同步位于外层调度脚本，不属于 `daily-job`。
+分钟重试本地 outbox；独立的 `portfolio-sqlite-backup.timer` 默认每日 `03:30`
+通过 `scripts/portfolio_scheduled_job.sh sqlite-backup` 生成一致恢复集热备
+（需显式启用 `--enable-sqlite-backup-timer`）。完整 Futu 同步位于外层调度脚本，不属于 `daily-job`。
 
 写入保护：
 
@@ -261,7 +263,7 @@ curl -X POST http://127.0.0.1:8765/analysis/valuation-evidence \
 
 `./pm` 常用命令会优先访问本地服务；服务不可用时回退到 `PortfolioService` 本地直连。使用 `--no-service` 可强制直连，使用 `--require-service` 可禁止 fallback。Linux 上可用 `scripts/install.sh --apply --enable-api-service` 显式启用 `portfolio-management-api.service`；安装器只生成 loopback unit，不会自动启用。
 
-HTTP 服务默认只绑定 `127.0.0.1` / `localhost` / `::1`，且当前不带鉴权。非 loopback 绑定必须显式 `--allow-remote`，并放在已有鉴权的网络边界后面。
+HTTP 服务默认只绑定 `127.0.0.1` / `localhost` / `::1`。单进程 `scripts/serve.py` 强制禁用代理头改写（`proxy_headers=False`），`/api/v1/*`（含 `/api/v1/agent/*`）、legacy 别名、`/health`、`/quality/status`、`/nav/record`、`/daily-nav-job`、`/report/*` 与 `/internal/*` 均严格限定 loopback（非 loopback 固定返回 `403 LOOPBACK_ONLY_ROUTE`）。启用 `service.lynx_api.enabled: true` 并配置非通配私网/Tailscale `service.lynx_api.bind_host` 后，同一进程额外绑定第二个私网套接字，仅暴露 `/api/lynx/v1/*`，并强制校验 `service.lynx_api.allowed_cidrs` 与 Bearer Token（经 systemd encrypted credential `pm-lynx-api-token` 或 macOS Keychain 交付）。
 `/analysis/valuation-evidence` 虽使用 POST 承载有界查询体，但不写持仓、NAV 或其他 portfolio 事实；它为同机 options-monitor 返回多账户非期权持仓、补充标的报价和显式 FX 证据。所有账户共享一个绝对 `price_timeout` deadline 和同一批去重行情/FX 快照；截止时返回 `success=true/status=partial` 及已完成证据，不会继续启动后续行情请求。
 `holdings_scope=non_futu` 只返回非富途 Holdings 估值，并附完整原始 broker 清单供 OM 预检；报价与汇率可读取本地缓存或请求数据源，但不清理过期报价，也不写缓存或持仓索引。默认 `all` 保持原有调用口径和行情缓存刷新行为。
 
@@ -357,7 +359,9 @@ sudo scripts/install.sh --apply --enable-quality-timer
 - `PM_STORAGE_BACKEND`（对应 `storage.backend`，默认 `feishu`；支持 `feishu` / `sqlite`，纯空白值会显式报错）
 - `PM_SQLITE_DB_PATH`（对应 `storage.sqlite.path`，未设置时默认 `<data.dir>/portfolio.sqlite3`）
 - `PM_FEISHU_NOTIFICATIONS_ENABLED`（对应 `notifications.feishu.enabled`，`feishu` 后端默认 `true`，`sqlite` 后端默认 `false`；关闭后跳过飞书通知发送，但不移除 `feishu` 存储后端所需凭据；非法布尔值会显式报错并拒绝发送）
-- `PM_LYNX_API_ENABLED` / `PM_LYNX_API_BIND_HOST` / `PM_LYNX_API_BIND_PORT`（启用 `service.lynx_api.enabled` 时要求非通配的私网/Tailscale/loopback IP 与 1–65535 合法端口）
+- `PM_LYNX_API_ENABLED` / `PM_LYNX_API_BIND_HOST` / `PM_LYNX_API_BIND_PORT` / `PM_LYNX_API_ALLOWED_CIDRS`（启用 `service.lynx_api.enabled` 时要求非通配的私网/Tailscale/loopback IP 与 1–65535 合法端口；Bearer Token 须通过 systemd encrypted credential `pm-lynx-api-token` 及可选 `pm-lynx-api-read-token` / 轮换备选凭据或 macOS Keychain 注入，不写入 YAML，也不保留空串/空列表占位键）
+- `PM_BACKUP_ONLINE_QUIESCE_ENABLED`（对应 `service.backup_quiesce.enabled`，开启后允许 `pm storage backup --quiesce-mode online` 经 loopback `/internal/backup-quiesce/*` 协调在线一致热备）
+- `PM_BACKUP_DIR` / `PM_BACKUP_QUIESCE_MODE` / `PM_BACKUP_TIMEOUT`（`scripts/portfolio_scheduled_job.sh sqlite-backup` 输出根目录、静默模式 `online|maintenance` 与锁超时秒数）
 - `PM_REPORTS_DIR`
 - `FUTU_OPEND_HOST` / `FUTU_OPEND_PORT`（NAV 交易日历查询）
 - `FEISHU_AGENT_APP_ID`
@@ -365,25 +369,26 @@ sudo scripts/install.sh --apply --enable-quality-timer
 - `FEISHU_LISTENER_APP_ID`
 - `FEISHU_APP_TOKEN`
 
-> **当前阶段存储边界说明（PR-2）**：`storage.backend: sqlite` 已实现本地 WAL SQLite 主库引擎与单事务 NAV+快照写入，但**普通启动与 `create_storage()` 不会静默建库**（缺库或结构漂移会显式报错拒绝）。
+> **SQLite 主库与一致恢复集运维边界**：`storage.backend: sqlite` 以本地 WAL SQLite（`portfolio.sqlite3`）作为业务真源，单事务原子写入 `nav_history` 与 `holdings_snapshot`，且**普通启动与 `create_storage()` 不会静默建库**（缺库或结构漂移会显式报错拒绝）。
 >
-> - **冷启动建账**：需先在配置中设定一致的 `cash_flow.effects.cutover_date`（`PM_CASH_FLOW_EFFECTS_CUTOVER_DATE`），并在无遗留账务队列/证据的空目录显式运行 `./pm storage init --backend sqlite --cutover-date YYYY-MM-DD --confirm`，在宿主静止锁内一次性创建权限 `0600` 的三库（`portfolio.sqlite3`、`cash_flow_effects.sqlite3`、`pm_operation_state.sqlite3`，`write_seq=0`），拒绝混合初始化、遗留账务队列或覆盖非空目录。
-> - **只读导出**：`./pm storage export-readonly --out <file>.sqlite3` 仅产出只读分析/导入快照与 `.sha256`，禁止直接替换运行目录续写。
-> - **一致恢复集备份（维护窗）**：`./pm storage backup --mode consistent-recovery --out <dir> --quiesce-mode maintenance --timeout 30` **必须先停止常驻服务与定时器**，再持有 `${PM_DATA_DIR}/locks/host-quiesce.lock` `LOCK_EX` 同步采集三库、证据文件与 `manifest.json`；当前阶段 `--quiesce-mode online` 显式以 `ONLINE_QUIESCE_NOT_ENABLED` 拒绝（需后续 PR-5 API 静默屏障就绪）。
-> - **空目录恢复验收**：`./pm storage restore --from <dir> --target-data-dir <empty_dir> [--expected-manifest-sha256 <sha>]` 默认 `--verify-only`，加 `--apply --confirm` 恢复到空目录并清除旧质量状态，随后须运行 `./pm quality refresh`。
-> - **飞书专用入口**：飞书多维表专用入口（事件监听、持仓变更监控、多维表架构迁移）在 `sqlite` 模式下仍显式以 `FEISHU_BACKEND_REQUIRED` 拒绝。
+> - **冷启动建账**：先在配置中设定一致的 `cash_flow.effects.cutover_date`，再在无遗留账务队列/证据的空目录执行 `./pm storage init --backend sqlite --cutover-date YYYY-MM-DD --confirm`，一次性创建权限 `0600` 的三库（`portfolio.sqlite3`、`cash_flow_effects.sqlite3`、`pm_operation_state.sqlite3`，`write_seq=0`）。
+> - **只读导出**：`./pm storage export-readonly --out <file>.sqlite3 --json` 仅产出只读分析或新环境冷导入快照与 `.sha256`，禁止直接替换已有运行目录续写。
+> - **一致恢复集热备**：`./pm storage backup --mode consistent-recovery --out <empty_dir> --quiesce-mode <maintenance|online> --timeout 30 --json` 持有 `${PM_DATA_DIR}/locks/host-quiesce.lock` `LOCK_EX` 同步采集三库、证据目录、补偿日志及外置 `FUTU_MMF_FUNDING_DIR` 清单并写 `manifest.json`；`maintenance` 模式用于停服务维护窗与迁移切库，`online` 模式通过 loopback `/internal/backup-quiesce/*` 协调短窗静默（需显式开启 `service.backup_quiesce.enabled: true`，未开启时显式以 `ONLINE_QUIESCE_NOT_ENABLED` 拒绝）。
+> - **空目录恢复验收**：`./pm storage restore --from <dir> --target-data-dir <empty_dir> [--expected-manifest-sha256 <sha>] --json` 默认 `--verify-only`，加 `--apply --confirm` 恢复到空目录并清除旧 `quality/status.v1.json`，恢复后须执行 `./pm quality refresh --json`。
+> - **飞书迁移与对账**：使用 `./pm storage audit-feishu`、`import-feishu`、`parity-check`、`cutover-baseline`、`verify-t0`、`diff-baseline`（或独立入口 `scripts/migrate_feishu_to_sqlite.py`），完整步骤与 T0/T1 边界见 `docs/migrations.md`。
+> - **飞书专用入口**：飞书多维表专用入口（事件监听、持仓变更监控、多维表架构迁移）在 `sqlite` 模式下显式以 `FEISHU_BACKEND_REQUIRED` 拒绝。
 
 ## 代码边界
 
 ```text
 src/
-├── service/              # HTTP 和 PortfolioService 应用边界
-├── app/                  # 账户、现金、估值、NAV、日报 payload 等编排服务
-├── domain/               # NAV 公式、收益/风险、报告投影等纯计算
+├── service/              # HTTP (OM V1 + Lynx V1)、鉴权/隔离与 PortfolioService 应用边界
+├── app/                  # 账户、合并账簿、现金、手工持仓、估值、NAV、日报 payload 等编排服务
+├── domain/               # NAV 公式、80 位 Decimal 组聚合、券商策略、收益/风险、报告投影等纯计算
 ├── pricing/              # 行情服务、provider、缓存策略、汇率
-├── storage/              # 后端无关存储协议与工厂（PortfolioStorageProtocol / create_storage）
+├── storage/              # 存储协议与工厂（PortfolioStorageProtocol / create_storage）及 sqlite/ 主库引擎
 ├── feishu/               # Feishu 表级 repository 和薄 mixin
-├── maintenance/          # nav_history repair/backfill 等维护入口
+├── maintenance/          # nav_history repair/backfill、SQLite 迁移、service_units、release_upgrade
 ├── portfolio.py          # 兼容 facade，委托 app/domain
 ├── price_fetcher.py      # 兼容 facade，委托 pricing
 └── feishu_storage.py     # FeishuStorage 门面（实现 PortfolioStorageProtocol）
@@ -395,6 +400,8 @@ src/
 
 ```bash
 python3 -m pytest tests -q
+python3 -m scripts.export_om_openapi --check
+python3 -m scripts.export_lynx_openapi --check
 git diff --check
 python3 -X pycache_prefix=/tmp/pm_pycache -m compileall src skill_api.py scripts/pm.py scripts/publish_daily_report.py
 ```

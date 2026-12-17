@@ -15,10 +15,33 @@ from pathlib import Path
 
 import yaml
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.config import (  # noqa: E402
+    normalize_storage_backend,
+    parse_strict_bool,
+)
+
 
 LABEL_PREFIX = "com.liuxie.portfolio-management"
 PLUTIL = "/usr/bin/plutil"
-SENSITIVE_CONFIG_KEYS = {"app_secret", "read_token", "user_token", "finnhub_api_key"}
+LYNX_YAML_SECRET_KEYS = frozenset({
+    "token",
+    "secondary_token",
+    "read_token",
+    "read_secondary_token",
+    "tokens",
+    "read_tokens",
+})
+SENSITIVE_CONFIG_KEYS = {
+    "app_secret",
+    "read_token",
+    "user_token",
+    "finnhub_api_key",
+    *LYNX_YAML_SECRET_KEYS,
+}
 
 
 class InstallError(ValueError):
@@ -41,6 +64,46 @@ def _owned_path(path: Path, *, directory: bool, executable: bool = False, allow_
         raise InstallError(f"path is not executable: {path}")
 
 
+def _is_nonempty_secret_value(value: object) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, tuple)):
+        return any(_is_nonempty_secret_value(item) for item in value)
+    return True
+
+
+def _detect_lynx_token_keys(payload: dict[str, object]) -> list[str]:
+    """Detect any Lynx bearer token keys in config.yaml (including empty placeholders)."""
+    found: set[str] = set()
+    service = payload.get("service")
+    if isinstance(service, dict):
+        lynx_api = service.get("lynx_api")
+        if isinstance(lynx_api, dict):
+            for key in lynx_api:
+                if str(key).lower() in LYNX_YAML_SECRET_KEYS:
+                    found.add(f"service.lynx_api.{key}")
+        for key in service:
+            key_text = str(key)
+            if key_text.lower().startswith("lynx_api."):
+                leaf = key_text.rsplit(".", 1)[-1].lower()
+                if leaf in LYNX_YAML_SECRET_KEYS:
+                    found.add(f"service.{key_text}")
+    flat_lynx_api = payload.get("service.lynx_api")
+    if isinstance(flat_lynx_api, dict):
+        for key in flat_lynx_api:
+            if str(key).lower() in LYNX_YAML_SECRET_KEYS:
+                found.add(f"service.lynx_api.{key}")
+    for key in payload:
+        key_text = str(key)
+        if key_text.lower().startswith("service.lynx_api."):
+            leaf = key_text.rsplit(".", 1)[-1].lower()
+            if leaf in LYNX_YAML_SECRET_KEYS:
+                found.add(key_text)
+    return sorted(found)
+
+
 def _contains_plaintext_secret(node: object, seen: set[int] | None = None) -> bool:
     if not isinstance(node, (dict, list)):
         return False
@@ -50,11 +113,89 @@ def _contains_plaintext_secret(node: object, seen: set[int] | None = None) -> bo
     seen.add(id(node))
     if isinstance(node, dict):
         return any(
-            (str(key).lower().split(".")[-1] in SENSITIVE_CONFIG_KEYS and value not in (None, ""))
+            (str(key).lower().split(".")[-1] in SENSITIVE_CONFIG_KEYS and _is_nonempty_secret_value(value))
             or _contains_plaintext_secret(value, seen)
             for key, value in node.items()
         )
     return any(_contains_plaintext_secret(value, seen) for value in node)
+
+
+DEPLOYMENT_SWITCH_YAML_PATHS = (
+    ("storage", "backend"),
+    ("notifications", "feishu", "enabled"),
+    ("service", "lynx_api", "enabled"),
+    ("service", "backup_quiesce", "enabled"),
+)
+
+
+def _yaml_nested_value(payload: dict[str, object], *parts: str) -> object:
+    """Read a nested YAML mapping value using the exact lookup semantics of src.config."""
+    node: object = payload
+    for part in parts:
+        if isinstance(node, dict) and part in node:
+            node = node[part]
+        else:
+            return None
+    return node
+
+
+def _detect_ambiguous_dotted_deployment_keys(
+    payload: dict[str, object],
+) -> list[str]:
+    """Detect dotted YAML keys that src.config ignores at runtime."""
+    found: set[str] = set()
+    for parts in DEPLOYMENT_SWITCH_YAML_PATHS:
+        for prefix_len in range(len(parts)):
+            node: object = payload
+            for part in parts[:prefix_len]:
+                if isinstance(node, dict) and part in node:
+                    node = node[part]
+                else:
+                    node = None
+                    break
+            if not isinstance(node, dict):
+                continue
+            for end in range(prefix_len + 2, len(parts) + 1):
+                dotted = ".".join(parts[prefix_len:end])
+                if dotted in node:
+                    found.add(".".join(parts))
+                    break
+    return sorted(found)
+
+
+def _deployment_profile(config: dict[str, object]) -> dict[str, object]:
+    ambiguous_dotted = _detect_ambiguous_dotted_deployment_keys(config)
+    if ambiguous_dotted:
+        raise InstallError(
+            "unsupported dotted YAML key(s) ignored at runtime: "
+            + ", ".join(ambiguous_dotted)
+            + "; rewrite using nested YAML mappings"
+        )
+    raw_backend = _yaml_nested_value(config, "storage", "backend")
+    if raw_backend is None or raw_backend == "":
+        backend = "feishu"
+    else:
+        try:
+            backend = normalize_storage_backend(raw_backend)
+        except ValueError as exc:
+            raise InstallError(str(exc)) from None
+
+    raw_notif = _yaml_nested_value(config, "notifications", "feishu", "enabled")
+    if raw_notif is None or raw_notif == "":
+        feishu_notifications_enabled = backend == "feishu"
+    else:
+        try:
+            feishu_notifications_enabled = parse_strict_bool(
+                raw_notif,
+                key="notifications.feishu.enabled",
+            )
+        except ValueError as exc:
+            raise InstallError(str(exc)) from None
+
+    return {
+        "storage_backend": backend,
+        "feishu_notifications_enabled": feishu_notifications_enabled,
+    }
 
 
 def _paths(args: argparse.Namespace) -> dict[str, Path]:
@@ -95,36 +236,67 @@ def _validate(args: argparse.Namespace) -> dict[str, Path]:
         config = yaml.safe_load(paths["config_file"].read_text(encoding="utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError):
         raise InstallError("configuration file cannot be parsed") from None
-    if not isinstance(config, dict) or _contains_plaintext_secret(config):
+    if not isinstance(config, dict):
         raise InstallError("configuration must be a mapping without plaintext secrets")
-    return paths
+    lynx_token_keys = _detect_lynx_token_keys(config)
+    if lynx_token_keys:
+        raise InstallError(
+            "configuration must be a mapping without plaintext secrets; remove Lynx token "
+            f"key(s) from YAML and store them in Keychain: {', '.join(lynx_token_keys)}"
+        )
+    if _contains_plaintext_secret(config):
+        raise InstallError("configuration must be a mapping without plaintext secrets")
+    profile = _deployment_profile(config)
+    return paths, profile
 
 
-def _jobs(paths: dict[str, Path]) -> dict[str, dict]:
+def _jobs(
+    paths: dict[str, Path],
+    *,
+    storage_backend: str = "feishu",
+    feishu_notifications_enabled: bool = True,
+) -> dict[str, dict]:
     app = paths["app_dir"]
     pm = str(paths["pm"])
     state = paths["data_dir"]
     lockf = "/usr/bin/lockf"
+    require_secure_feishu = storage_backend == "feishu" or feishu_notifications_enabled
     env = {
         "PORTFOLIO_CONFIG_FILE": str(paths["config_file"]),
         "PM_DATA_DIR": str(state),
         "PM_REPORTS_DIR": str(paths["reports_dir"]),
         "TZ": "Asia/Shanghai",
-        "PM_REQUIRE_SECURE_FEISHU_CREDENTIALS": "1",
         "PM_CREDENTIAL_BACKEND": "keychain",
         "PM_KEYCHAIN_FILE": str(paths["keychain_file"]),
         "PM_REQUIRE_VENV": "1",
     }
+    if require_secure_feishu:
+        env["PM_REQUIRE_SECURE_FEISHU_CREDENTIALS"] = "1"
+    events_env = {**env, "PM_REQUIRE_SECURE_FEISHU_CREDENTIALS": "1"}
     schedule_env = {**env, "PORTFOLIO_PM_BIN": pm}
+    backup_env = {
+        **schedule_env,
+        "PM_BACKUP_QUIESCE_MODE": "online",
+        "PM_BACKUP_TIMEOUT": "30",
+    }
+    if storage_backend == "sqlite":
+        preflight_args = (
+            [pm, "config", "doctor", "--require-secure-feishu", "--json"]
+            if feishu_notifications_enabled
+            else [pm, "config", "doctor", "--json"]
+        )
+    else:
+        preflight_args = ["/bin/bash", str(app / "scripts/macos_preflight.sh")]
     jobs = {
         "api": ([str(paths["python"]), str(app / "scripts/serve.py"), "--host", "127.0.0.1", "--port", "8765"], env, {"RunAtLoad": True, "KeepAlive": True}),
-        "events": ([pm, "events", "listen", "--confirm", "--json"], env, {"RunAtLoad": True, "KeepAlive": True}),
+        "events": ([pm, "events", "listen", "--confirm", "--json"], events_env, {"RunAtLoad": True, "KeepAlive": True}),
         "nav-morning": ([lockf, "-k", "-t", "0", str(state / "scheduled.lock"), str(app / "scripts/portfolio_scheduled_job.sh"), "morning"], schedule_env, {"StartCalendarInterval": [{"Weekday": day, "Hour": 8, "Minute": 10} for day in range(1, 7)]}),
         "futu-evening": ([lockf, "-k", "-t", "0", str(state / "scheduled.lock"), str(app / "scripts/portfolio_scheduled_job.sh"), "evening"], schedule_env, {"StartCalendarInterval": [{"Weekday": day, "Hour": 17, "Minute": 10} for day in range(1, 6)]}),
         "cash-flow-scan": ([pm, "cash-flow", "effects", "scan", "--json"], env, {"StartCalendarInterval": [{"Minute": minute} for minute in (0, 15, 30, 45)]}),
         "receipt-dispatch": ([lockf, "-k", "-t", "0", str(state / "receipts.lock"), pm, "receipts", "dispatch", "--limit", "100", "--confirm", "--json"], env, {"StartInterval": 300}),
         "quality-refresh": ([lockf, "-k", "-t", "0", str(state / "quality.lock"), pm, "quality", "refresh", "--json"], env, {"StartInterval": 900}),
-        "preflight": (["/bin/bash", str(app / "scripts/macos_preflight.sh")], env, {}),
+        "sqlite-backup": ([lockf, "-k", "-t", "0", str(state / "sqlite-backup.lock"), str(app / "scripts/portfolio_scheduled_job.sh"), "sqlite-backup"], backup_env, {"StartCalendarInterval": {"Hour": 3, "Minute": 30}}),
+        "preflight": (preflight_args, env, {}),
         "quality-preflight": ([pm, "config", "quality-preflight", "--json"], env, {}),
         "futu-preflight": ([pm, "config", "futu-preflight", "--json"], env, {}),
     }
@@ -144,9 +316,13 @@ def _jobs(paths: dict[str, Path]) -> dict[str, dict]:
 
 
 def build_plan(args: argparse.Namespace) -> tuple[dict[str, Path], dict[str, bytes]]:
-    paths = _validate(args)
+    paths, profile = _validate(args)
     rendered = {}
-    for suffix, job in _jobs(paths).items():
+    for suffix, job in _jobs(
+        paths,
+        storage_backend=str(profile["storage_backend"]),
+        feishu_notifications_enabled=bool(profile["feishu_notifications_enabled"]),
+    ).items():
         blob = plistlib.dumps(job, sort_keys=True)
         if plistlib.loads(blob) != job:
             raise InstallError(f"plist round-trip failed: {suffix}")

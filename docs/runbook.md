@@ -298,7 +298,7 @@ python scripts/nav_history_repair.py patch \
 
 Apply writes an append-only journal under `${PM_DATA_DIR}/nav_repair/`. Inspect the returned `status`, `applied`, `failed`, `pending`, and `journal_path`; do not treat a non-zero exit as a full rollback. For `partial`, run the exact returned `resume_command` after fixing the underlying error, or use `rollback_command` to restore recorded original target fields in reverse order. Resume rejects a changed patch plan digest, and both resume and rollback fail closed when the current live row matches neither the recorded original nor target state.
 
-## Cash Flow Reconcile
+## Cash Flow Reconcile & `applying` Recovery
 
 Manual `cash_flow` rows may omit generated fields, but daily NAV writes will
 block until generated fields are reconciled.
@@ -307,6 +307,119 @@ block until generated fields are reconciled.
 ./pm cash-flow reconcile --account lx --json
 ./pm cash-flow reconcile --account lx --apply --confirm --json
 ```
+
+### SQLite Backend: Deterministic Receipt Recovery (`applying`)
+
+On `storage.backend: sqlite`, balance-mutating `cash_flow` effects write
+`effect_apply_receipts` inside the same SQLite transaction as CASH holding
+updates. If a confirm crashes mid-flight and leaves `state=applying`:
+
+```bash
+# Dry-run default: strictly read-only across all three resolution branches
+./pm cash-flow effects recover --effect-id <EFFECT_ID> --json
+
+# Apply deterministic transition (finalize_applied / reset_stale_repreview / compensation_required)
+./pm cash-flow effects recover --effect-id <EFFECT_ID> --apply --confirm --json
+```
+
+Non-`cash_flow` effects and legacy Feishu `applying` records without SQLite
+preconditions are rejected with `LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY`.
+
+### Legacy Feishu Backend: Audited Resolution Before Migration
+
+Before migrating from Feishu to SQLite, resolve any legacy Feishu `applying`
+effect on the Feishu backend using per-target live readback + digest binding:
+
+```bash
+./pm cash-flow effects resolve-legacy-applying \
+  --effect-id <EFFECT_ID> \
+  --decision <mark_applied|mark_stale|mark_compensation_pending> \
+  --reason "<audit reason>" \
+  --dry-run --json
+
+./pm cash-flow effects resolve-legacy-applying \
+  --effect-id <EFFECT_ID> \
+  --decision <mark_applied|mark_stale|mark_compensation_pending> \
+  --observed-snapshot-digest <SHA256> \
+  --reason "<audit reason>" \
+  --confirm --json
+```
+
+## SQLite Storage Backup, Export & Empty-Directory Restore
+
+Interactive `./pm` invocations do **not** inherit systemd `EnvironmentFile=` or
+macOS LaunchAgent variables. Before running any storage command below in a fresh
+shell, explicitly export the target deployment's non-secret config, data, and
+reports paths:
+
+```bash
+export PORTFOLIO_CONFIG_FILE="/etc/portfolio-management/config.yaml"   # or "$HOME/.portfolio-management/config.yaml" on macOS
+export PM_DATA_DIR="/var/lib/portfolio-management/.data"               # or "$HOME/.portfolio-management/.data" on macOS
+export PM_REPORTS_DIR="/var/lib/portfolio-management/reports"          # or "$HOME/.portfolio-management/reports" on macOS
+```
+
+Keep the three storage operations strictly separate:
+
+1. **Cold-start empty initialization**:
+
+```bash
+./pm storage init --backend sqlite --cutover-date YYYY-MM-DD --confirm --json
+./pm config doctor --json
+```
+
+2. **Read-only business DB export** (read-only analysis or new-host cold import
+   only; **never** overwrite a live runtime directory with it):
+
+```bash
+./pm storage export-readonly --out /tmp/portfolio-readonly.sqlite3 --json
+```
+
+3. **Consistent recovery set backup** (the **only** supported artifact for
+   disaster recovery or cloud-to-Mac continuation):
+
+```bash
+# Maintenance window (services & timers stopped):
+./pm storage backup --mode consistent-recovery \
+  --out "${PM_DATA_DIR}/backups/consistent-recovery-<ts>" \
+  --quiesce-mode maintenance --timeout 30 --json
+
+# Online mode (requires service.backup_quiesce.enabled=true & running local API):
+./pm storage backup --mode consistent-recovery \
+  --out "${PM_DATA_DIR}/backups/consistent-recovery-<ts>" \
+  --quiesce-mode online --timeout 30 --json
+```
+
+4. **Empty-directory verification and restore** (always verify first; fails
+   closed on non-empty target, manifest/file tamper, DB integrity/FK errors,
+   `applying` rows, or external `FUTU_MMF_FUNDING_DIR` mismatch):
+
+```bash
+./pm storage restore \
+  --from <recovery_dir> \
+  --target-data-dir "${PM_DATA_DIR}" \
+  --expected-manifest-sha256 <MANIFEST_SHA256> \
+  --verify-only --json
+
+./pm storage restore \
+  --from <recovery_dir> \
+  --target-data-dir "${PM_DATA_DIR}" \
+  --expected-manifest-sha256 <MANIFEST_SHA256> \
+  --apply --confirm --json
+
+# Confirm PORTFOLIO_CONFIG_FILE and PM_DATA_DIR point at the restored directory,
+# then regenerate quality/status.v1.json before enabling consumers:
+./pm config doctor --json
+./pm quality refresh --json
+```
+
+5. **T1 incident recovery policy**: once cutover enters T1 (writes opened on
+   SQLite), there is **no automatic write-back to Feishu**. For application
+   bugs, keep the three live SQLite databases intact and roll back to a
+   schema-compatible Release tag (or apply a forward hotfix). For storage
+   corruption, restore the latest verified `consistent-recovery` set into an
+   empty directory and explicitly reconcile subsequent deltas. Use
+   `./pm storage diff-baseline --baseline <cutover_baseline.json> --json` for
+   three-DB row-level audit troubleshooting only. See `docs/migrations.md`.
 
 ## Close Account NAV Point
 
@@ -375,6 +488,8 @@ Repair duplicates before running the daily job.
 
 ```bash
 python3 -m pytest tests -q
+python3 -m scripts.export_om_openapi --check
+python3 -m scripts.export_lynx_openapi --check
 git diff --check
 python3 -X pycache_prefix=/tmp/pm_pycache -m compileall src skill_api.py scripts/pm.py scripts/publish_daily_report.py
 ```

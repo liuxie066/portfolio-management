@@ -54,7 +54,24 @@ def test_runtime_archive_excludes_development_and_unknown_root_files(package, tm
         source.extractall(tmp_path, filter="data")
         paths = {m.name.split("/", 1)[1] for m in source.getmembers() if m.isfile()}
     assert not any(path.startswith(("tests/", "docs/gateflow/", "docs/reviews/", "decisions/", ".")) for path in paths)
-    assert not paths & {"AGENTS.md", "LESSONS.md", "future-development-file.md", "scripts/publish_release.py"}
+    assert not paths & {
+        "AGENTS.md",
+        "LESSONS.md",
+        "future-development-file.md",
+        "scripts/publish_release.py",
+        "scripts/export_om_openapi.py",
+        "scripts/export_lynx_openapi.py",
+        "contracts/om-api/v1.openapi.json",
+        "contracts/lynx-api/v1.openapi.json",
+    }
+    assert {
+        "scripts/migrate_feishu_to_sqlite.py",
+        "src/storage/sqlite/storage.py",
+        "src/storage/sqlite/backup.py",
+        "src/service/lynx_http.py",
+        "src/service/auth.py",
+        "src/maintenance/sqlite_migration.py",
+    } <= paths
     runtime = tmp_path / f"portfolio-management-{version}"
     schema = runtime / "contracts/quality-monitoring/quality_status.v1.schema.json"
     jsonschema.Draft202012Validator.check_schema(json.loads(schema.read_text()))
@@ -255,3 +272,30 @@ def test_publisher_attaches_and_reads_back_exact_built_assets(package):
                                expected_sha=sha, head_sha=sha, version=tag[1:], assets=assets)
     assert result == "verified-public"
     assert calls[0][-2:] == [str(archive), str(checksums)]
+
+
+def test_quality_contract_workflow_enforces_both_om_and_lynx_openapi_checks():
+    workflow = (ROOT / ".github/workflows/quality-contract.yml").read_text(encoding="utf-8")
+    assert "python -m scripts.export_om_openapi --check" in workflow
+    assert "python -m scripts.export_lynx_openapi --check" in workflow
+    assert "tests/test_lynx_auth_boundary.py" in workflow
+    assert "tests/test_release_package.py" in workflow
+
+
+def test_config_example_has_non_secret_sqlite_and_lynx_sections():
+    import yaml
+
+    raw = (ROOT / "config.example.yaml").read_text(encoding="utf-8")
+    parsed = yaml.safe_load(raw)
+    assert parsed["storage"] == {"backend": "feishu", "sqlite": {"path": ""}}
+    assert parsed["notifications"] == {"feishu": {"enabled": True}}
+    assert parsed["service"]["backup_quiesce"] == {"enabled": False}
+    assert parsed["service"]["lynx_api"] == {
+        "enabled": False,
+        "bind_host": "",
+        "bind_port": 8766,
+        "allowed_cidrs": ["127.0.0.1/32", "::1/128", "100.64.0.0/10"],
+    }
+    assert "app_secret:" not in raw
+    for forbidden_key in ("token", "secondary_token", "read_token", "read_secondary_token"):
+        assert forbidden_key not in parsed["service"]["lynx_api"]

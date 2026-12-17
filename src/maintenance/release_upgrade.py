@@ -170,6 +170,26 @@ def _show(unit):
     return result
 
 
+def _show_optional(unit):
+    raw = _run(["systemctl", "show", unit, "--property=LoadState,ActiveState,SubState,MainPID,UnitFileState,WorkingDirectory,ExecStart"])
+    result = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+    load_state = result.get("LoadState")
+    active_state = result.get("ActiveState")
+    if load_state in {"not-found", "masked"} and active_state not in BUSY:
+        return {
+            "LoadState": load_state,
+            "ActiveState": active_state or "inactive",
+            "UnitFileState": result.get("UnitFileState", ""),
+            "installed": False,
+        }
+    if load_state != "loaded" or not active_state:
+        raise ValueError("required installed PM unit is unavailable")
+    execution = result.pop("ExecStart", "")
+    result["ExecStartSha256"] = hashlib.sha256(execution.encode()).hexdigest()
+    result["installed"] = True
+    return result
+
+
 def _configuration(config_dir):
     files = sorted(p for p in config_dir.iterdir() if p.is_file())
     if not files or not (config_dir / "config.yaml").is_file():
@@ -302,8 +322,13 @@ def _snapshot(current_link, release_dir, config_dir, runtime_dir):
         raise ValueError("target must be a newer prepared direct release sibling")
     prepared = _prepared(release_dir)
     states = {unit: _show(unit) for unit in (*units.TIMERS, *units.SERVICES, *units.JOBS)}
+    for unit in (*units.OPTIONAL_TIMERS, *units.OPTIONAL_JOBS):
+        states[unit] = _show_optional(unit)
     for unit in (*units.SERVICES, *units.JOBS):
         if states[unit].get("WorkingDirectory") != str(current_link):
+            raise ValueError("PM services must already bind the stable link")
+    for unit in units.OPTIONAL_JOBS:
+        if states[unit].get("installed") and states[unit].get("WorkingDirectory") != str(current_link):
             raise ValueError("PM services must already bind the stable link")
     if not all(states[unit].get("StableEntrypoint") for unit in units.SERVICES):
         raise ValueError("PM workers must execute the stable release entry points")
@@ -369,14 +394,20 @@ def _switch(link, target):
         temporary.unlink(missing_ok=True)
 
 
-def _locked(stack, path, *, create=False):
+def _locked(stack, path, *, create=False, optional=False):
     import fcntl
 
     # Existing job locks keep their provisioned ownership and access modes.
     flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
-    descriptor = os.open(path, flags | os.O_NOFOLLOW, 0o600)
+    try:
+        descriptor = os.open(path, flags | os.O_NOFOLLOW, 0o600)
+    except FileNotFoundError:
+        if optional and not create:
+            return False
+        raise
     stream = stack.enter_context(os.fdopen(descriptor, "a+" if create else "r"))
     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return True
 
 
 def activate_release(*, current_link, release_dir, config_dir, runtime_dir, apply=False,
@@ -414,7 +445,11 @@ def activate_release(*, current_link, release_dir, config_dir, runtime_dir, appl
         receipt = runtime_dir / ("release-upgrade-" + uuid4().hex + ".json")
         out.update(status="activating", receipt_path=str(receipt), success=False)
         _write(receipt, out, exclusive=True)
-        active_timers = [u for u in units.TIMERS if plan["units"][u]["ActiveState"] == "active"]
+        installed_optional_timers = [
+            u for u in units.OPTIONAL_TIMERS if plan["units"][u].get("installed")
+        ]
+        managed_timers = [*units.TIMERS, *installed_optional_timers]
+        active_timers = [u for u in managed_timers if plan["units"][u]["ActiveState"] == "active"]
         paused = stopped = switched = False
         cancellation = None
         job_stack = ExitStack()
@@ -425,7 +460,12 @@ def activate_release(*, current_link, release_dir, config_dir, runtime_dir, appl
                 _run(["systemctl", "stop", *active_timers])
             for path in units.JOB_LOCKS:
                 _locked(job_stack, path)
-            if any(_show(unit)["ActiveState"] in BUSY for unit in units.JOBS):
+            for path in units.OPTIONAL_JOB_LOCKS:
+                _locked(job_stack, path, optional=True)
+            if (
+                any(_show(unit)["ActiveState"] in BUSY for unit in units.JOBS)
+                or any(_show_optional(unit)["ActiveState"] in BUSY for unit in units.OPTIONAL_JOBS)
+            ):
                 raise RuntimeError("PM write job is still active")
             if _configuration(config_dir) != plan["configuration"] or current_link.resolve() != previous:
                 raise ValueError("configuration/current release changed")
@@ -466,8 +506,8 @@ def activate_release(*, current_link, release_dir, config_dir, runtime_dir, appl
                     raise RuntimeError("rollback is unverified; automatic triggers remain paused")
                 if paused and active_timers:
                     _run(["systemctl", "start", *active_timers])
-                for timer in units.TIMERS:
-                    state = _show(timer)
+                for timer in managed_timers:
+                    state = _show_optional(timer) if timer in units.OPTIONAL_TIMERS else _show(timer)
                     original = plan["units"][timer]
                     if (state["ActiveState"], state.get("UnitFileState")) != (original["ActiveState"], original.get("UnitFileState")):
                         raise RuntimeError("original timer activation was not restored")
