@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.34 - 2026-12-17
+
+- Keep Feishu as the default and add optional SQLite storage with migration audits, shadow comparisons, consistent backups and empty-directory recovery.
+- Add account groups, manual holdings snapshots, cash-flow and sync-gap queries, and authenticated Lynx API access.
+- Return the documented distribution object from the full report API.
+
 ## 0.2.33 - 2026-12-04
 
 - Retry transient Feishu tenant-token network failures with short, bounded backoff so cash-flow scans can recover while preserving deadline budgets and token caching.
