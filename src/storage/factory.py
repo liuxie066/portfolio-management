@@ -8,7 +8,6 @@ from src import config
 from .protocol import (
     FeishuBackendRequiredError,
     PortfolioStorageProtocol,
-    StorageBackendNotImplementedError,
 )
 
 SUPPORTED_STORAGE_BACKENDS = frozenset({"feishu", "sqlite"})
@@ -32,12 +31,7 @@ def create_storage(
     feishu_client: Any = None,
     **kwargs: Any,
 ) -> PortfolioStorageProtocol:
-    """Construct the configured storage backend without hardcoding FeishuStorage.
-
-    In PR-1, ``storage.backend == 'feishu'`` is the default and only implemented
-    backend; ``storage.backend == 'sqlite'`` fails closed with
-    :class:`StorageBackendNotImplementedError` until PR-2 lands ``SqliteStorage``.
-    """
+    """Construct the configured storage backend without hardcoding FeishuStorage."""
     if backend is None:
         selected = get_storage_backend()
     else:
@@ -53,6 +47,8 @@ def create_storage(
         return feishu_storage.FeishuStorage(**kwargs)
 
     if selected == "sqlite":
-        raise StorageBackendNotImplementedError("sqlite")
+        from src.storage.sqlite.storage import SqliteStorage
+
+        return SqliteStorage(**kwargs)
 
     raise ValueError(f"unsupported storage.backend: {selected!r}")

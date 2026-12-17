@@ -25,7 +25,7 @@ class CashFlowAuditTimestampRecovery:
         sources = {}
         for raw in self.storage.get_raw_cash_flows(account=account, require_complete=True):
             facts = CompletedCashFlowFacts.require(raw)
-            source = CashFlowEffectService.source_from_cash_flow(facts.to_cash_flow())
+            source = CashFlowEffectService.source_from_cash_flow_facts(facts)
             if source["account"] != account or source["record_id"] in sources:
                 raise ValueError("recovery source account/record identity is ambiguous")
             sources[source["record_id"]] = source

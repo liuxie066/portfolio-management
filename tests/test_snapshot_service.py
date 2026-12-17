@@ -420,9 +420,16 @@ def test_holding_snapshot_preserves_quantity_precision():
         quantity=0.00000001,
         market_value_cny=0,
     ).quantity == 0.00000001
+    from decimal import Decimal
+
+    assert HoldingSnapshot(
+        **{**base, "price": 100000000, "cny_price": 100000000},
+        quantity=Decimal("0.000000004999"),
+        market_value_cny=0.50,
+    ).exact_quantity == Decimal("0.000000004999")
 
 
-@pytest.mark.parametrize("quantity", [0, "-0", "0.000000004", "-0.000000004"])
+@pytest.mark.parametrize("quantity", [0, "-0", "0.0000000000004", "-0.0000000000004"])
 def test_holding_snapshot_rejects_quantity_that_normalizes_to_zero(quantity):
     from src.snapshot_models import HoldingSnapshot
 

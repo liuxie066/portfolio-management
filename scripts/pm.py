@@ -1084,7 +1084,7 @@ def cmd_cash_flow_effects_init(args):
     def direct():
         from src import config
         from src.app.cash_flow_effect_service import CashFlowEffectService
-        from src.app.cash_flow_effect_store import CashFlowEffectStore
+        from src.app.cash_flow_effect_store import CashFlowEffectStore, parse_strict_iso_date
         from src.storage import create_storage
 
         path = CashFlowEffectStore.resolve_db_path()
@@ -1098,14 +1098,15 @@ def cmd_cash_flow_effects_init(args):
                 "set cash_flow.effects.cutover_date in the unified config "
                 "before initialization"
             )
-        if date.fromisoformat(str(configured)[:10]) != date.fromisoformat(
-            args.cutover_date
-        ):
+        if parse_strict_iso_date(
+            configured,
+            label="configured cash_flow.effects.cutover_date",
+        ) != parse_strict_iso_date(args.cutover_date, label="cutover_date"):
             raise RuntimeError(
                 "configured cash_flow.effects.cutover_date differs from init argument"
             )
         storage = create_storage()
-        flows = storage.get_cash_flows()
+        flows = CashFlowEffectService.load_authoritative_cash_flows(storage)
         holdings = storage.get_cash_holdings_fresh()
         store = CashFlowEffectStore.initialize(
             cutover_date=args.cutover_date,
@@ -1985,6 +1986,113 @@ def cmd_receipts_resolve(args):
     return result
 
 
+def cmd_storage_init(args):
+    from src.storage.sqlite.backup import init_sqlite_storage
+
+    backend = str(args.backend or "").strip().lower()
+    if backend != "sqlite":
+        res = {
+            "success": False,
+            "code": "UNSUPPORTED_STORAGE_BACKEND",
+            "error": f"pm storage init only supports --backend sqlite, got {args.backend!r}",
+        }
+        _dump(res, bool(args.json))
+        return res
+    try:
+        res = init_sqlite_storage(
+            cutover_date=args.cutover_date,
+            confirm=bool(args.confirm),
+            require_configured_cutover=True,
+        )
+    except Exception as exc:
+        res = {
+            "success": False,
+            "code": getattr(exc, "code", None) or type(exc).__name__,
+            "error": str(exc),
+        }
+    _dump(res, bool(args.json))
+    return res
+
+
+def cmd_storage_export_readonly(args):
+    from src.storage.sqlite.backup import export_readonly
+
+    try:
+        res = export_readonly(out_path=args.out)
+    except Exception as exc:
+        res = {
+            "success": False,
+            "code": getattr(exc, "code", None) or type(exc).__name__,
+            "error": str(exc),
+        }
+    _dump(res, bool(args.json))
+    return res
+
+
+def _parse_finite_non_negative_float(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(
+            f"timeout must be a finite non-negative number, got {raw!r}"
+        )
+    return value
+
+
+def cmd_storage_backup(args):
+    from src.storage.sqlite.backup import backup_consistent_recovery
+
+    if args.mode != "consistent-recovery":
+        res = {
+            "success": False,
+            "code": "UNSUPPORTED_BACKUP_MODE",
+            "error": f"unsupported backup mode: {args.mode!r}",
+        }
+        _dump(res, bool(args.json))
+        return res
+    try:
+        timeout = float(args.timeout)
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError(f"timeout must be a finite non-negative number, got {args.timeout!r}")
+        res = backup_consistent_recovery(
+            out_dir=args.out,
+            quiesce_mode=args.quiesce_mode,
+            timeout=timeout,
+        )
+    except Exception as exc:
+        res = {
+            "success": False,
+            "code": getattr(exc, "code", None) or type(exc).__name__,
+            "error": str(exc),
+        }
+    _dump(res, bool(args.json))
+    return res
+
+
+def cmd_storage_restore(args):
+    from src.storage.sqlite.backup import restore_consistent_recovery
+
+    verify_only = not bool(args.apply)
+    try:
+        res = restore_consistent_recovery(
+            from_dir=args.from_dir,
+            target_data_dir=args.target_data_dir,
+            verify_only=verify_only,
+            confirm=bool(args.confirm),
+            expected_manifest_sha256=getattr(args, "expected_manifest_sha256", None),
+        )
+    except Exception as exc:
+        res = {
+            "success": False,
+            "code": getattr(exc, "code", None) or type(exc).__name__,
+            "error": str(exc),
+        }
+    _dump(res, bool(args.json))
+    return res
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="pm", description="portfolio-management CLI")
     p.set_defaults(func=cmd_ls)
@@ -2635,6 +2743,54 @@ def build_parser() -> argparse.ArgumentParser:
     p_init_nav.add_argument("--account", default=argparse.SUPPRESS, help="account to operate on; defaults to config/PORTFOLIO_ACCOUNT")
     p_init_nav.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
     p_init_nav.set_defaults(func=cmd_init_nav)
+
+    p_storage = sp.add_parser("storage", help="SQLite primary storage initialization, export, backup, and restore")
+    storage_sub = p_storage.add_subparsers(dest="storage_cmd", required=True)
+
+    p_storage_init = storage_sub.add_parser("init", help="initialize empty SQLite primary and workflow databases")
+    p_storage_init.add_argument("--backend", required=True, choices=["sqlite"], help="storage backend to initialize")
+    p_storage_init.add_argument("--cutover-date", required=True, help="immutable cash-flow effects cutover date (YYYY-MM-DD)")
+    p_storage_init.add_argument("--confirm", action="store_true", help="execute initialization (preview by default)")
+    p_storage_init.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
+    p_storage_init.set_defaults(func=cmd_storage_init)
+
+    p_storage_export = storage_sub.add_parser("export-readonly", help="export a verified read-only portfolio.sqlite3 snapshot")
+    p_storage_export.add_argument("--out", required=True, help="destination .sqlite3 path (must not exist)")
+    p_storage_export.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
+    p_storage_export.set_defaults(func=cmd_storage_export_readonly)
+
+    p_storage_backup = storage_sub.add_parser("backup", help="create a host-quiesced consistent recovery set")
+    p_storage_backup.add_argument("--mode", required=True, choices=["consistent-recovery"], help="backup mode")
+    p_storage_backup.add_argument("--out", required=True, help="destination directory (must be empty or absent)")
+    p_storage_backup.add_argument(
+        "--quiesce-mode",
+        default="maintenance",
+        choices=["maintenance", "online"],
+        help="quiesce mode (maintenance in PR-2; online requires PR-5 API quiesce)",
+    )
+    p_storage_backup.add_argument(
+        "--timeout",
+        type=_parse_finite_non_negative_float,
+        default=30.0,
+        help="finite non-negative seconds to wait for host-quiesce.lock LOCK_EX",
+    )
+    p_storage_backup.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
+    p_storage_backup.set_defaults(func=cmd_storage_backup)
+
+    p_storage_restore = storage_sub.add_parser("restore", help="verify or restore a consistent recovery set into an empty directory")
+    p_storage_restore.add_argument("--from", dest="from_dir", required=True, help="source consistent-recovery directory")
+    p_storage_restore.add_argument("--target-data-dir", required=True, help="empty target data directory")
+    restore_mode = p_storage_restore.add_mutually_exclusive_group()
+    restore_mode.add_argument("--verify-only", action="store_true", default=True, help="verify recovery set without writing (default)")
+    restore_mode.add_argument("--apply", action="store_true", help="restore into empty target directory (requires --confirm)")
+    p_storage_restore.add_argument("--confirm", action="store_true", help="required with --apply")
+    p_storage_restore.add_argument(
+        "--expected-manifest-sha256",
+        default=None,
+        help="optional independently stored SHA-256 of manifest.json to detect full manifest rewrite",
+    )
+    p_storage_restore.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
+    p_storage_restore.set_defaults(func=cmd_storage_restore)
 
     service = sp.add_parser("service", help="controlled deployment operations")
     service_commands = service.add_subparsers(dest="service_operation", required=True)

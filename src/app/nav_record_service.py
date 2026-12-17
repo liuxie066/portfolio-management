@@ -1,9 +1,11 @@
 """NAV record orchestration service."""
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 import logging
 from datetime import date, datetime
-from typing import Any, Optional
+from decimal import Decimal
+from typing import Any, Iterator, Mapping, Optional
 
 from src import config
 from src.app.compensation_service import PartialWriteError
@@ -18,7 +20,12 @@ from src.domain.snapshot_contracts import (
     attached_normalized_valuation,
 )
 from src.models import NAVHistory, PortfolioValuation
-from src.process_lock import account_lock_key, process_lock
+from src.process_lock import (
+    account_lock_key,
+    host_quiesce_shared,
+    nav_history_lock_key,
+    process_lock,
+)
 from src.time_utils import bj_now_naive, bj_today
 
 
@@ -139,6 +146,26 @@ class NavRecordService:
             dry_run=dry_run,
         )
 
+    def _supports_atomic_nav_snapshot(self) -> bool:
+        return getattr(self.storage, "supports_atomic_nav_snapshot", False) is True
+
+    @contextmanager
+    def _nav_write_locks(self, account: str) -> Iterator[None]:
+        from pathlib import Path
+
+        conn_mgr = getattr(self.storage, "connection_manager", None)
+        quiesce_dir = getattr(conn_mgr, "quiesce_data_dir", None)
+        lock_kwargs = (
+            {"data_dir": Path(quiesce_dir)}
+            if isinstance(quiesce_dir, (Path, str))
+            else {}
+        )
+        with ExitStack() as stack:
+            stack.enter_context(host_quiesce_shared(**lock_kwargs))
+            stack.enter_context(process_lock(nav_history_lock_key(), **lock_kwargs))
+            stack.enter_context(process_lock(account_lock_key(account), **lock_kwargs))
+            yield
+
     def _fresh_nav_on_date(self, *, account: str, nav_date: date) -> Any:
         nav_repo = getattr(self.storage, "nav_history", None)
         preload = getattr(nav_repo, "preload_nav_index", None)
@@ -192,14 +219,19 @@ class NavRecordService:
             dry_run=dry_run,
         )
 
-        # A read-only NAV preview catches overwrite conflicts before the durable
-        # prepare event and before any remote mutation.
-        self._write_nav(
-            nav_record,
-            overwrite_existing=overwrite_existing,
-            dry_run=True,
-            use_bulk_persist=False,
-        )
+        # A read-only NAV preview catches overwrite conflicts before any mutation.
+        atomic_mode = self._supports_atomic_nav_snapshot()
+        preview_fn = getattr(self.storage, "preview_nav_write", None) if atomic_mode else None
+        nav_preview = None
+        if callable(preview_fn):
+            nav_preview = preview_fn(nav_record, overwrite_existing=overwrite_existing)
+        else:
+            self._write_nav(
+                nav_record,
+                overwrite_existing=overwrite_existing,
+                dry_run=True,
+                use_bulk_persist=False,
+            )
 
         base_details = dict(nav_record.details or {})
         planned_status = "planned" if dry_run else "prepared"
@@ -228,6 +260,56 @@ class NavRecordService:
                 **planned_details,
                 "snapshot_preview": preview,
             }
+            return nav_record
+
+        if atomic_mode:
+            atomic_persist = getattr(self.storage, "persist_nav_and_snapshot_atomic", None)
+            if not callable(atomic_persist):
+                raise AttributeError(
+                    "storage declares supports_atomic_nav_snapshot=True "
+                    "but does not implement persist_nav_and_snapshot_atomic"
+                )
+            complete_evidence = self.manager.snapshot_service.evidence(
+                normalized_valuation=normalized_valuation,
+                plan=plan,
+                authority=bound,
+                status="complete",
+            )
+            complete_details = {
+                **base_details,
+                "snapshot_evidence": complete_evidence,
+                "snapshot_persisted": True,
+                "snapshot_status": "complete",
+                "snapshot_digest": plan.row_digest,
+                "snapshot_plan_digest": plan.plan_digest,
+            }
+            expected_nav_baseline = (
+                nav_preview.get("nav_baseline")
+                if isinstance(nav_preview, Mapping)
+                else None
+            )
+            if not isinstance(expected_nav_baseline, Mapping):
+                raise RuntimeError(
+                    "atomic NAV persistence requires preview_nav_write() nav_baseline"
+                )
+            atomic_result = atomic_persist(
+                nav_record=nav_record,
+                complete_details=complete_details,
+                plan=plan,
+                authority=bound,
+                overwrite_existing=overwrite_existing,
+                expected_nav_baseline=expected_nav_baseline,
+                acquire_locks=False,
+            )
+            nav_record.record_id = atomic_result["nav_record_id"]
+            nav_record.details = complete_details
+            write_local = getattr(self.manager.snapshot_service, "_write_local_snapshot", None)
+            if callable(write_local):
+                write_local(
+                    account=account,
+                    as_of=as_of,
+                    snapshots=list(plan.desired),
+                )
             return nav_record
 
         task_id = self.manager.compensation.new_task_id()
@@ -544,7 +626,7 @@ class NavRecordService:
                 normalized_valuation=normalized_valuation,
                 snapshot_write_authority=snapshot_write_authority,
             )
-        with process_lock(account_lock_key(account)):
+        with self._nav_write_locks(account):
             return self._record_nav_impl(
                 account=account,
                 valuation=valuation,
@@ -667,27 +749,30 @@ class NavRecordService:
         current_year = today.strftime("%Y")
 
         valuation_projection = NavCalculator.project_valuation(
-            canonical_valuation
+            canonical_valuation,
+            normalized_valuation=normalized_valuation,
         )
         canonical_valuation = canonical_valuation.model_copy(update={
             "total_value_cny": float(valuation_projection.total_value),
             "cash_value_cny": float(valuation_projection.cash_value),
-            "stock_value_cny": float(
-                valuation_projection.non_cash_value
-                - valuation_projection.fund_value
-                - NavCalculator.to_decimal(canonical_valuation.option_value_cny)
-                - NavCalculator.to_decimal(canonical_valuation.pending_asset_value_cny)
-            ),
+            "stock_value_cny": float(valuation_projection.equity_value),
             "fund_value_cny": float(valuation_projection.fund_value),
+            "option_value_cny": float(valuation_projection.option_value),
+            "pending_asset_value_cny": float(valuation_projection.pending_asset_value),
             "cn_asset_value": float(valuation_projection.cn_exposure_value),
             "us_asset_value": float(valuation_projection.us_exposure_value),
             "hk_asset_value": float(valuation_projection.hk_exposure_value),
         })
-        stock_value = float(valuation_projection.non_cash_value)
-        cash_value = float(valuation_projection.cash_value)
-        total_value = float(valuation_projection.total_value)
-        stock_ratio = float(valuation_projection.stock_weight)
-        cash_ratio = float(valuation_projection.cash_weight)
+        object.__setattr__(
+            canonical_valuation,
+            "_valuation_projection",
+            valuation_projection,
+        )
+        stock_value = valuation_projection.non_cash_value
+        cash_value = valuation_projection.cash_value
+        total_value = valuation_projection.total_value
+        stock_ratio = valuation_projection.stock_weight
+        cash_ratio = valuation_projection.cash_weight
 
         if nav_history_snapshot is None:
             all_navs = self._load_navs(account)
@@ -883,7 +968,7 @@ class NavRecordService:
     ) -> NAVHistory:
         """Serialize CLOSED history calculation through exact-set completion."""
 
-        with process_lock(account_lock_key(account)):
+        with self._nav_write_locks(account):
             return self._record_closed_nav_impl(
                 account=account,
                 nav_date=nav_date,
@@ -957,7 +1042,8 @@ class NavRecordService:
         compatibility_valuation = normalized_valuation.to_portfolio_valuation()
         normalized_valuation.assert_compatible(compatibility_valuation)
         valuation_projection = NavCalculator.project_valuation(
-            compatibility_valuation
+            compatibility_valuation,
+            normalized_valuation=normalized_valuation,
         )
 
         context = nav_write_context or NavWriteContext(
@@ -985,19 +1071,27 @@ class NavRecordService:
         nav_record = NAVHistory(
             date=nav_date,
             account=account,
-            total_value=float(valuation_projection.total_value),
-            cash_value=float(valuation_projection.cash_value),
-            stock_value=float(valuation_projection.non_cash_value),
-            fund_value=float(valuation_projection.fund_value),
-            cn_stock_value=float(valuation_projection.cn_exposure_value),
-            us_stock_value=float(valuation_projection.us_exposure_value),
-            hk_stock_value=float(valuation_projection.hk_exposure_value),
-            stock_weight=float(valuation_projection.stock_weight),
-            cash_weight=float(valuation_projection.cash_weight),
-            shares=compatibility_valuation.shares,
-            nav=compatibility_valuation.nav,
-            cash_flow=float(NavCalculator.quantize_money(daily_cash_flow)),
-            share_change=0.0,
+            total_value=valuation_projection.total_value,
+            cash_value=valuation_projection.cash_value,
+            stock_value=valuation_projection.non_cash_value,
+            fund_value=valuation_projection.fund_value,
+            cn_stock_value=valuation_projection.cn_exposure_value,
+            us_stock_value=valuation_projection.us_exposure_value,
+            hk_stock_value=valuation_projection.hk_exposure_value,
+            stock_weight=valuation_projection.stock_weight,
+            cash_weight=valuation_projection.cash_weight,
+            shares=(
+                normalized_valuation.shares
+                if normalized_valuation.shares is not None
+                else compatibility_valuation.shares
+            ),
+            nav=(
+                normalized_valuation.nav
+                if normalized_valuation.nav is not None
+                else compatibility_valuation.nav
+            ),
+            cash_flow=NavCalculator.quantize_money(daily_cash_flow),
+            share_change=Decimal("0.00"),
             details={
                 "status": "CLOSED",
                 "finality": context.to_details(),

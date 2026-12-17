@@ -13,16 +13,24 @@ import sqlite3
 import threading
 import uuid
 from contextlib import contextmanager, nullcontext
-from datetime import date
+from datetime import date, datetime
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Iterable, Optional
+import re
+from typing import Any, Dict, Iterable, Mapping, Optional
 
 from src import config
+from src.process_lock import host_quiesce_shared, resolve_quiesce_data_dir
+from src.storage.sqlite.schema import (
+    snapshot_sqlite_schema,
+    verify_sqlite_schema_matches,
+)
 from src.time_utils import bj_now_naive
 
 
 SCHEMA_VERSION = "1"
 HASH_CONTRACT_VERSION = "cash-flow-effects.v1"
+KNOWN_HASH_CONTRACTS = frozenset({HASH_CONTRACT_VERSION})
 TERMINAL_STATES = {"applied", "record_only"}
 UNRESOLVED_STATES = {
     "scheduled",
@@ -60,12 +68,153 @@ def sha256_json(value: Any) -> str:
     return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
 
 
+def compute_effect_source_hash(
+    source: Mapping[str, Any],
+    *,
+    contract_version: str = HASH_CONTRACT_VERSION,
+) -> str:
+    """Compute the versioned canonical source_hash for a cash_flow_effects row."""
+    contract = str(contract_version or "").strip()
+    if contract == HASH_CONTRACT_VERSION:
+        return sha256_json({"contract": contract, "source": dict(source)})
+    raise ValueError(f"unsupported cash-flow effect hash_contract_version: {contract!r}")
+
+
+def verify_effect_source_digest(
+    *,
+    effect_id: str,
+    hash_contract_version: str,
+    source_hash: str,
+    source_json: Any,
+    row_columns: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """Decode source_json, recompute its versioned source_hash, and verify consistency."""
+    contract = str(hash_contract_version or "").strip()
+    if contract not in KNOWN_HASH_CONTRACTS:
+        raise ValueError(
+            f"unsupported hash_contract_version for effect_id={effect_id}: {contract!r}"
+        )
+    if isinstance(source_json, Mapping):
+        decoded = dict(source_json)
+    else:
+        try:
+            decoded = json.loads(str(source_json))
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"corrupt source_json for effect_id={effect_id}: {exc}") from exc
+    if not isinstance(decoded, dict):
+        raise ValueError(f"source_json must be an object for effect_id={effect_id}")
+    expected_hash = compute_effect_source_hash(decoded, contract_version=contract)
+    if str(source_hash or "") != expected_hash:
+        raise ValueError(
+            f"source_hash mismatch for effect_id={effect_id}: "
+            f"stored={source_hash!r}, recomputed={expected_hash!r}"
+        )
+    if row_columns is not None:
+        expected_cols = {
+            "record_id": str(decoded.get("record_id") or ""),
+            "account": str(decoded.get("account") or ""),
+            "broker": str(decoded.get("broker") or ""),
+            "currency": str(decoded.get("currency") or ""),
+            "signed_amount": str(decoded.get("signed_amount") or "0"),
+            "flow_date": str(decoded.get("flow_date") or ""),
+        }
+        for col_name, exp_val in expected_cols.items():
+            if col_name in row_columns and str(row_columns[col_name] or "") != exp_val:
+                raise ValueError(
+                    f"cash_flow_effects column {col_name} disagrees with source_json "
+                    f"for effect_id={effect_id}: row={row_columns[col_name]!r}, "
+                    f"source={exp_val!r}"
+                )
+    return decoded
+
+
+_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def parse_strict_iso_date(value: str | date, *, label: str = "cutover_date") -> date:
+    """Parse an exact YYYY-MM-DD date or pure date object; reject timestamps and trailing junk."""
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if not isinstance(value, str):
+        raise ValueError(f"invalid {label}: {value!r}; expected YYYY-MM-DD")
+    text = value.strip()
+    if not _STRICT_ISO_DATE_RE.fullmatch(text):
+        raise ValueError(f"invalid {label}: {value!r}; expected exact YYYY-MM-DD")
+    return date.fromisoformat(text)
+
+
+@lru_cache(maxsize=1)
+def _expected_effects_schema() -> dict[str, Any]:
+    ref_conn = sqlite3.connect(":memory:")
+    try:
+        CashFlowEffectStore._create_schema(ref_conn)
+        return snapshot_sqlite_schema(ref_conn)
+    finally:
+        ref_conn.close()
+
+
+def verify_effects_schema_readonly(
+    conn: sqlite3.Connection,
+    label: str = "cash_flow_effects.sqlite3",
+) -> dict[str, str]:
+    """Verify cash_flow_effects tables, column affinities/constraints/defaults, indexes, unique constraints, and effect_meta."""
+    expected = _expected_effects_schema()
+    actual = snapshot_sqlite_schema(conn)
+    verify_sqlite_schema_matches(actual, expected, label=label)
+
+    effect_meta = {
+        str(row[0]): str(row[1])
+        for row in conn.execute("SELECT key, value FROM effect_meta").fetchall()
+    }
+    if effect_meta.get("schema_version") != SCHEMA_VERSION:
+        raise RuntimeError(
+            f"{label} unsupported schema_version: {effect_meta.get('schema_version')}"
+        )
+    cutover_date = str(effect_meta.get("cutover_date") or "").strip()
+    if not cutover_date:
+        raise RuntimeError(f"{label} lacks cutover_date")
+    parse_strict_iso_date(cutover_date, label="cutover_date")
+    database_id = str(effect_meta.get("database_id") or "").strip()
+    if not database_id:
+        raise RuntimeError(f"{label} lacks database_id")
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "cutover_date": cutover_date,
+        "database_id": database_id,
+    }
+
+
+class EffectApplyingProtectedError(RuntimeError):
+    """Raised when a mutation tries to supersede or overwrite an applying effect."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        effect_id: str | None = None,
+        effect_kind: str | None = None,
+        record_id: str | None = None,
+    ) -> None:
+        self.code = "EFFECT_APPLYING_IN_PROGRESS"
+        self.effect_id = effect_id
+        self.effect_kind = effect_kind
+        self.record_id = record_id
+        super().__init__(message)
+
+
 class CashFlowEffectStore:
     """Single-host durable store; normal construction never creates a database."""
 
-    def __init__(self, db_path: Optional[str | Path] = None, *, read_only: bool = False):
+    def __init__(
+        self,
+        db_path: Optional[str | Path] = None,
+        *,
+        read_only: bool = False,
+        data_dir: Optional[str | Path] = None,
+    ):
         self.db_path = self.resolve_db_path(db_path)
         self.read_only = read_only
+        self._explicit_data_dir = Path(data_dir).expanduser() if data_dir is not None else None
         self._transaction_state = threading.local()
         if not self.db_path.exists():
             raise RuntimeError(
@@ -88,26 +237,36 @@ class CashFlowEffectStore:
         *,
         cutover_date: str | date,
         db_path: Optional[str | Path] = None,
+        data_dir: Optional[str | Path] = None,
     ) -> "CashFlowEffectStore":
-        parsed_cutover = cls._parse_date(cutover_date).isoformat()
+        parsed_cutover = parse_strict_iso_date(cutover_date, label="cutover_date").isoformat()
         path = cls.resolve_db_path(db_path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        quiesce_root = resolve_quiesce_data_dir(
+            path.parent,
+            data_dir=Path(data_dir).expanduser() if data_dir is not None else None,
+        )
         try:
-            with cls._connect_path(path) as conn:
-                cls._create_schema(conn)
-                cls._set_meta_if_absent(conn, "schema_version", SCHEMA_VERSION)
-                cls._set_meta_if_absent(conn, "cutover_date", parsed_cutover)
-                cls._set_meta_if_absent(conn, "database_id", uuid.uuid4().hex)
-                stored = cls._get_meta(conn, "cutover_date")
-                if stored != parsed_cutover:
-                    raise RuntimeError(
-                        "cash-flow effect cutover_date is immutable: "
-                        f"database={stored}, requested={parsed_cutover}"
-                    )
+            with host_quiesce_shared(data_dir=quiesce_root):
+                conn = cls._connect_path(path)
+                try:
+                    with conn:
+                        cls._create_schema(conn)
+                        cls._set_meta_if_absent(conn, "schema_version", SCHEMA_VERSION)
+                        cls._set_meta_if_absent(conn, "cutover_date", parsed_cutover)
+                        cls._set_meta_if_absent(conn, "database_id", uuid.uuid4().hex)
+                        stored = cls._get_meta(conn, "cutover_date")
+                        if stored != parsed_cutover:
+                            raise RuntimeError(
+                                "cash-flow effect cutover_date is immutable: "
+                                f"database={stored}, requested={parsed_cutover}"
+                            )
+                finally:
+                    conn.close()
         except sqlite3.DatabaseError as exc:
             raise RuntimeError(f"cash-flow effect database initialization failed: {path}: {exc}") from exc
         path.chmod(0o600)
-        return cls(path)
+        return cls(path, data_dir=data_dir)
 
     @staticmethod
     def _connect_path(path: Path) -> sqlite3.Connection:
@@ -118,6 +277,9 @@ class CashFlowEffectStore:
         conn.execute("PRAGMA journal_mode = WAL")
         return conn
 
+    def _quiesce_data_dir(self) -> Path:
+        return resolve_quiesce_data_dir(self.db_path.parent, data_dir=self._explicit_data_dir)
+
     @contextmanager
     def _connect(self):
         if not self.db_path.exists():
@@ -126,27 +288,33 @@ class CashFlowEffectStore:
         if active is not None:
             yield active
             return
-        try:
-            if self.read_only:
-                conn = sqlite3.connect(
-                    self.db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10,
-                )
-                conn.row_factory = sqlite3.Row
-                conn.execute("PRAGMA query_only = ON")
-            else:
-                conn = self._connect_path(self.db_path)
-        except sqlite3.Error as exc:
-            raise RuntimeError(
-                f"cash-flow effect database unavailable: {self.db_path}: {exc}"
-            ) from exc
-        try:
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+        quiesce_cm = (
+            nullcontext()
+            if self.read_only
+            else host_quiesce_shared(data_dir=self._quiesce_data_dir())
+        )
+        with quiesce_cm:
+            try:
+                if self.read_only:
+                    conn = sqlite3.connect(
+                        self.db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10,
+                    )
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("PRAGMA query_only = ON")
+                else:
+                    conn = self._connect_path(self.db_path)
+            except sqlite3.Error as exc:
+                raise RuntimeError(
+                    f"cash-flow effect database unavailable: {self.db_path}: {exc}"
+                ) from exc
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
     @contextmanager
     def transaction(self):
@@ -157,18 +325,19 @@ class CashFlowEffectStore:
             raise RuntimeError("nested cash-flow effect transactions are not supported")
         if not self.db_path.exists():
             raise RuntimeError(f"cash-flow effect database disappeared: {self.db_path}")
-        conn = self._connect_path(self.db_path)
-        self._transaction_state.connection = conn
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            yield
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._transaction_state.connection = None
-            conn.close()
+        with host_quiesce_shared(data_dir=self._quiesce_data_dir()):
+            conn = self._connect_path(self.db_path)
+            self._transaction_state.connection = conn
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                yield
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                self._transaction_state.connection = None
+                conn.close()
 
     @staticmethod
     def _create_schema(conn: sqlite3.Connection) -> None:
@@ -325,7 +494,7 @@ class CashFlowEffectStore:
             raise RuntimeError(
                 "cash-flow effect cutover config is missing after database activation"
             )
-        requested = self._parse_date(configured)
+        requested = parse_strict_iso_date(configured, label="configured cutover_date")
         stored = self.cutover_date
         if requested != stored:
             raise RuntimeError(
@@ -385,7 +554,12 @@ class CashFlowEffectStore:
             raise ValueError(f"unknown cash-flow effect state: {state}")
         record_id = str(source["record_id"])
         now = bj_now_naive().isoformat()
-        with self._connect() as conn:
+        tx_cm = (
+            nullcontext()
+            if getattr(self._transaction_state, "connection", None) is not None
+            else self.transaction()
+        )
+        with tx_cm, self._connect() as conn:
             latest = conn.execute(
                 """
                 SELECT * FROM cash_flow_effects
@@ -396,6 +570,14 @@ class CashFlowEffectStore:
             ).fetchone()
             if latest and str(latest["source_hash"]) == source_hash:
                 return self._decode(latest)
+            if latest and str(latest["state"]) == "applying":
+                raise EffectApplyingProtectedError(
+                    "EFFECT_APPLYING_IN_PROGRESS: cannot supersede applying effect "
+                    f"{latest['effect_id']} ({effect_kind}/{record_id})",
+                    effect_id=str(latest["effect_id"]),
+                    effect_kind=effect_kind,
+                    record_id=record_id,
+                )
             version = int(latest["version"]) + 1 if latest else 1
             effect_id = f"cfe_{uuid.uuid4().hex}"
             conn.execute(
@@ -427,13 +609,31 @@ class CashFlowEffectStore:
                 ),
             )
             if latest and latest["state"] in UNRESOLVED_STATES:
-                conn.execute(
+                cursor = conn.execute(
                     """
                     UPDATE cash_flow_effects SET state = 'superseded', updated_at = ?
-                    WHERE effect_id = ?
+                    WHERE effect_id = ? AND state = ? AND state != 'applying'
                     """,
-                    (now, latest["effect_id"]),
+                    (now, latest["effect_id"], str(latest["state"])),
                 )
+                if cursor.rowcount != 1:
+                    current = conn.execute(
+                        "SELECT state, effect_kind, record_id FROM cash_flow_effects WHERE effect_id = ?",
+                        (latest["effect_id"],),
+                    ).fetchone()
+                    if current is not None and str(current["state"]) == "applying":
+                        raise EffectApplyingProtectedError(
+                            "EFFECT_APPLYING_IN_PROGRESS: cannot supersede applying effect "
+                            f"{latest['effect_id']} ({effect_kind}/{record_id})",
+                            effect_id=str(latest["effect_id"]),
+                            effect_kind=effect_kind,
+                            record_id=record_id,
+                        )
+                    raise RuntimeError(
+                        f"cash-flow effect supersede conflict: effect_id={latest['effect_id']}, "
+                        f"expected_state={latest['state']}, "
+                        f"current_state={current['state'] if current else 'missing'}"
+                    )
                 self._append_event(
                     conn,
                     str(latest["effect_id"]),
@@ -446,7 +646,11 @@ class CashFlowEffectStore:
                 event_type,
                 {"source_hash": source_hash, "mode": mode, "effect_kind": effect_kind},
             )
-        return self.get_effect(effect_id) or {}
+            created = conn.execute(
+                "SELECT * FROM cash_flow_effects WHERE effect_id = ?",
+                (effect_id,),
+            ).fetchone()
+            return self._decode(created) if created else {}
 
     def update_effect(
         self,
@@ -457,6 +661,7 @@ class CashFlowEffectStore:
         event_type: str,
         event_payload: Optional[Dict[str, Any]] = None,
         expected_states: Optional[Iterable[str]] = None,
+        allow_applying_transition: bool = False,
     ) -> Dict[str, Any]:
         if state is not None and state not in KNOWN_STATES:
             raise ValueError(f"unknown cash-flow effect state: {state}")
@@ -485,6 +690,8 @@ class CashFlowEffectStore:
         params = list(values.values())
         where = "effect_id = ?"
         params.append(effect_id)
+        if not allow_applying_transition:
+            where += " AND state != 'applying'"
         expected = tuple(expected_states or ())
         if expected:
             where += f" AND state IN ({','.join('?' for _ in expected)})"
@@ -496,9 +703,21 @@ class CashFlowEffectStore:
             )
             if cursor.rowcount != 1:
                 current = conn.execute(
-                    "SELECT state FROM cash_flow_effects WHERE effect_id = ?",
+                    "SELECT state, effect_kind, record_id FROM cash_flow_effects WHERE effect_id = ?",
                     (effect_id,),
                 ).fetchone()
+                if (
+                    current is not None
+                    and str(current["state"]) == "applying"
+                    and not allow_applying_transition
+                ):
+                    raise EffectApplyingProtectedError(
+                        "EFFECT_APPLYING_IN_PROGRESS: cannot mutate applying effect "
+                        f"{effect_id} without allow_applying_transition=True",
+                        effect_id=effect_id,
+                        effect_kind=str(current["effect_kind"]),
+                        record_id=str(current["record_id"]),
+                    )
                 raise RuntimeError(
                     f"cash-flow effect state conflict: effect_id={effect_id}, "
                     f"state={current['state'] if current else 'missing'}, "

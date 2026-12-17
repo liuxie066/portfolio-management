@@ -16,6 +16,7 @@ from src.domain.snapshot_contracts import (
     digest_payload,
     snapshot_business_key,
     snapshot_digest,
+    snapshot_exact_record_payload,
     snapshot_row_payload,
 )
 from src.snapshot_models import HoldingSnapshot
@@ -42,6 +43,14 @@ class SnapshotService:
         self.storage = storage
         self.data_dir = data_dir or config.get_data_dir()
 
+    def _project_snapshot_for_storage(
+        self,
+        snapshot: HoldingSnapshot,
+    ) -> HoldingSnapshot:
+        if callable(getattr(type(self.storage), "project_holding_snapshot", None)):
+            return self.storage.project_holding_snapshot(snapshot)
+        return snapshot
+
     def build_holdings_snapshots(
         self,
         *,
@@ -57,7 +66,10 @@ class SnapshotService:
             raise ValueError(
                 "normalized valuation account mismatch for holdings snapshot"
             )
-        return list(normalized_valuation.to_snapshot_rows(as_of=as_of))
+        return [
+            self._project_snapshot_for_storage(row)
+            for row in normalized_valuation.to_snapshot_rows(as_of=as_of)
+        ]
 
     def plan_exact_set(
         self,
@@ -470,7 +482,7 @@ class SnapshotService:
                 "digest_version": SNAPSHOT_DIGEST_VERSION,
                 "digest": snapshot_digest(snapshots),
                 "snapshots": [
-                    snapshot.model_dump(mode="json") for snapshot in snapshots
+                    snapshot_exact_record_payload(snapshot) for snapshot in snapshots
                 ],
             }
             out_file.write_text(

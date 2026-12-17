@@ -9,6 +9,18 @@ start_year: 2024
 data:
   dir: .data
 
+storage:
+  # Supported backends: feishu (legacy default), sqlite (local WAL primary DB)
+  backend: feishu
+  sqlite:
+    # Empty uses <data.dir>/portfolio.sqlite3
+    path: ""
+
+notifications:
+  feishu:
+    # Optional IM receipt delivery; defaults to true on feishu backend and false on sqlite
+    enabled: true
+
 nav:
   disable_runtime_validation: false
 

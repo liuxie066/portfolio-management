@@ -67,7 +67,7 @@ from src.maintenance.nav_history_repair.common import (
 )
 from src.maintenance.nav_history_repair.context import NavRepairContext, create_nav_repair_context
 from src.models import NAVHistory
-from src.process_lock import account_lock_key, process_lock
+from src.process_lock import account_lock_key, nav_history_lock_key, process_lock
 
 
 def _iso_to_date(s: str) -> date:
@@ -786,9 +786,10 @@ def _current_rows(context: NavRepairContext, plan: Dict[str, Any]) -> Dict[str, 
 
 
 def _apply_journal(*, context: NavRepairContext, journal_path: Path, resume: bool) -> Dict[str, Any]:
-    with process_lock(account_lock_key(context.account)):
-        with process_lock(f"nav-repair:{journal_path.resolve()}"):
-            return _apply_journal_locked(context=context, journal_path=journal_path, resume=resume)
+    with process_lock(nav_history_lock_key()):
+        with process_lock(account_lock_key(context.account)):
+            with process_lock(f"nav-repair:{journal_path.resolve()}"):
+                return _apply_journal_locked(context=context, journal_path=journal_path, resume=resume)
 
 
 def _apply_journal_locked(*, context: NavRepairContext, journal_path: Path, resume: bool) -> Dict[str, Any]:
@@ -936,9 +937,10 @@ def _apply_journal_locked(*, context: NavRepairContext, journal_path: Path, resu
 
 
 def _rollback_journal(*, context: NavRepairContext, journal_path: Path) -> Dict[str, Any]:
-    with process_lock(account_lock_key(context.account)):
-        with process_lock(f"nav-repair:{journal_path.resolve()}"):
-            return _rollback_journal_locked(context=context, journal_path=journal_path)
+    with process_lock(nav_history_lock_key()):
+        with process_lock(account_lock_key(context.account)):
+            with process_lock(f"nav-repair:{journal_path.resolve()}"):
+                return _rollback_journal_locked(context=context, journal_path=journal_path)
 
 
 def _rollback_journal_locked(*, context: NavRepairContext, journal_path: Path) -> Dict[str, Any]:

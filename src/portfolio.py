@@ -428,7 +428,7 @@ class PortfolioManager:
         cumulative_nav_change, daily_appreciation,
         month_appreciation, year_appreciation,
         cumulative_appreciation, initial_value, first_year_data,
-        cagr=0.0,
+        cagr=0.0, exact_decimals=None,
     ) -> NAVHistory:
         """构建 NAVHistory 对象（含 details 字典）"""
         return self.nav_calculator.build_nav_record(
@@ -459,6 +459,7 @@ class PortfolioManager:
             initial_value=initial_value,
             first_year_data=first_year_data,
             cagr=cagr,
+            exact_decimals=exact_decimals,
         )
 
     def _print_nav_summary(

@@ -27,7 +27,13 @@ from src.domain.holding_mutations import (
 )
 from src.domain.snapshot_contracts import SnapshotSetConflictError
 from src.models import Holding
-from src.process_lock import account_lock_key, process_lock
+from src.process_lock import (
+    account_lock_key,
+    host_quiesce_shared,
+    nav_history_lock_key,
+    process_lock,
+    resolve_quiesce_data_dir,
+)
 from src.time_utils import bj_now_naive
 
 
@@ -108,6 +114,9 @@ class CompensationService:
         self.storage = storage
         self.queue_file = Path(queue_file) if queue_file else (config.get_data_dir() / "compensation_tasks.jsonl")
 
+    def _quiesce_data_dir(self) -> Path:
+        return resolve_quiesce_data_dir(self.queue_file.parent)
+
     @staticmethod
     def new_task_id() -> str:
         return f"repair_{uuid.uuid4().hex}"
@@ -154,7 +163,7 @@ class CompensationService:
             related_record_id=related_record_id,
         )
         mirror_eligible = self._payload_is_supported(payload)
-        with process_lock(f"compensation:{task.task_id}"):
+        with host_quiesce_shared(data_dir=self._quiesce_data_dir()), process_lock(f"compensation:{task.task_id}"):
             self._append_event({
                 "event": "CREATED",
                 **asdict(task),
@@ -191,7 +200,7 @@ class CompensationService:
             raise ValueError("prepared compensation payload requires targets")
         if not all(self._target_is_supported(target) for target in targets):
             raise ValueError("prepared compensation payload contains unsupported target")
-        with process_lock(f"compensation:{task.task_id}"):
+        with host_quiesce_shared(data_dir=self._quiesce_data_dir()), process_lock(f"compensation:{task.task_id}"):
             self._append_event({
                 "event": "CREATED",
                 **asdict(task),
@@ -202,7 +211,7 @@ class CompensationService:
     def update_status(self, task_id: str, status: str, **metadata: Any) -> None:
         """Append a durable lifecycle event for an existing prepared task."""
 
-        with process_lock(f"compensation:{task_id}"):
+        with host_quiesce_shared(data_dir=self._quiesce_data_dir()), process_lock(f"compensation:{task_id}"):
             if self.get_task(task_id) is None:
                 raise ValueError(f"compensation task not found: {task_id}")
             self._append_status(task_id, status, **metadata)
@@ -251,10 +260,23 @@ class CompensationService:
         target_accounts.discard("")
         if not target_accounts:
             target_accounts.add(str(initial.get("account") or ""))
+        has_nav_target = any(
+            isinstance(target, dict) and target.get("type") == "HOLDINGS_SNAPSHOT_TARGET_SET"
+            for target in (initial.get("payload") or {}).get("targets") or []
+        )
         with ExitStack() as lock_stack:
+            lock_stack.enter_context(host_quiesce_shared(data_dir=self._quiesce_data_dir()))
+            if has_nav_target:
+                lock_stack.enter_context(
+                    process_lock(nav_history_lock_key(), data_dir=self._quiesce_data_dir())
+                )
             for account in sorted(target_accounts):
-                lock_stack.enter_context(process_lock(account_lock_key(account)))
-            lock_stack.enter_context(process_lock(f"compensation:{task_id}"))
+                lock_stack.enter_context(
+                    process_lock(account_lock_key(account), data_dir=self._quiesce_data_dir())
+                )
+            lock_stack.enter_context(
+                process_lock(f"compensation:{task_id}", data_dir=self._quiesce_data_dir())
+            )
             task = self.get_task(task_id)
             if task is None:
                 raise ValueError(f"compensation task not found: {task_id}")
@@ -412,7 +434,8 @@ class CompensationService:
         self.queue_file.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(event, ensure_ascii=False, sort_keys=True, default=str) + "\n"
         lock_key = f"compensation-log:{self.queue_file.resolve()}"
-        with process_lock(lock_key):
+        quiesce_dir = resolve_quiesce_data_dir(self.queue_file.parent)
+        with host_quiesce_shared(data_dir=quiesce_dir), process_lock(lock_key):
             fd = os.open(self.queue_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
                 with os.fdopen(fd, "a", encoding="utf-8") as handle:

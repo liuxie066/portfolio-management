@@ -927,21 +927,21 @@ def test_nav_snapshot_exact_set_holds_account_lock_through_remote_actions(
     manager = _manager(storage)
     service = NavRecordService(manager=manager, storage=storage)
     valuation = _valuation()
-    lock_state = {"key": None}
+    held_locks: list[str] = []
 
     @contextmanager
     def fake_process_lock(key):
-        assert lock_state["key"] is None
-        lock_state["key"] = key
+        assert key not in held_locks
+        held_locks.append(key)
         try:
             yield
         finally:
-            lock_state["key"] = None
+            assert held_locks.pop() == key
 
     original_apply = storage.apply_holding_snapshot_actions.side_effect
 
     def apply_under_lock(**kwargs):
-        assert lock_state["key"] == "account-write:a"
+        assert held_locks == ["nav-history-write", "account-write:a"]
         return original_apply(**kwargs)
 
     monkeypatch.setattr(
@@ -952,7 +952,7 @@ def test_nav_snapshot_exact_set_holds_account_lock_through_remote_actions(
 
     def history_under_lock(account):
         assert account == "a"
-        assert lock_state["key"] == "account-write:a"
+        assert held_locks == ["nav-history-write", "account-write:a"]
         return {"_nav_objects": []}
 
     storage.get_nav_index.side_effect = history_under_lock
@@ -975,7 +975,7 @@ def test_nav_snapshot_exact_set_holds_account_lock_through_remote_actions(
     )
 
     assert result.details["snapshot_status"] == "complete"
-    assert lock_state["key"] is None
+    assert held_locks == []
 
 
 def test_same_account_writers_calculate_from_history_inside_one_lock(monkeypatch):
@@ -1006,21 +1006,25 @@ def test_same_account_writers_calculate_from_history_inside_one_lock(monkeypatch
     valuation = _valuation()
     first_entered = threading.Event()
     release_first = threading.Event()
-    serial = threading.Lock()
+    serial_locks = {
+        "nav-history-write": threading.Lock(),
+        "account-write:a": threading.Lock(),
+    }
     entry_count = 0
     entry_count_lock = threading.Lock()
 
     @contextmanager
     def fake_process_lock(key):
         nonlocal entry_count
-        assert key == "account-write:a"
-        with entry_count_lock:
-            entry_count += 1
-            current_entry = entry_count
-        with serial:
-            if current_entry == 1:
-                first_entered.set()
-                assert release_first.wait(timeout=2)
+        assert key in serial_locks
+        with serial_locks[key]:
+            if key == "account-write:a":
+                with entry_count_lock:
+                    entry_count += 1
+                    current_entry = entry_count
+                if current_entry == 1:
+                    first_entered.set()
+                    assert release_first.wait(timeout=2)
             yield
 
     monkeypatch.setattr(
@@ -1582,20 +1586,20 @@ def test_closed_nav_history_read_and_calculation_are_under_account_lock(
     storage = _storage()
     manager = _manager(storage)
     service = NavRecordService(manager=manager, storage=storage)
-    lock_state = {"key": None}
+    held_locks: list[str] = []
 
     @contextmanager
     def fake_process_lock(key):
-        assert lock_state["key"] is None
-        lock_state["key"] = key
+        assert key not in held_locks
+        held_locks.append(key)
         try:
             yield
         finally:
-            lock_state["key"] = None
+            assert held_locks.pop() == key
 
     def history_under_lock(account):
         assert account == "a"
-        assert lock_state["key"] == "account-write:a"
+        assert held_locks == ["nav-history-write", "account-write:a"]
         return {"_nav_objects": []}
 
     monkeypatch.setattr(
@@ -1638,7 +1642,7 @@ def test_closed_nav_history_read_and_calculation_are_under_account_lock(
     )
 
     assert result.details["snapshot_status"] == "planned"
-    assert lock_state["key"] is None
+    assert held_locks == []
 
 
 def test_closed_nav_uses_exact_empty_snapshot_set_and_overwrite_authority():

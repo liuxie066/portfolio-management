@@ -1,10 +1,12 @@
 """Durable delivery for consolidated NAV receipts."""
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Dict, Optional
 from uuid import uuid4
 
 from src import config
+from src.process_lock import host_quiesce_shared, resolve_quiesce_data_dir
 
 from .nav_history_receipt_service import NavHistoryReceiptService
 from .operation_state_store import OperationStateStore
@@ -21,6 +23,14 @@ class NavReceiptOutboxService:
         self.store = store or OperationStateStore()
         self.sender = sender or NavHistoryReceiptService()
 
+    def _quiesce_data_dir(self) -> Path:
+        quiesce_fn = getattr(self.store, "_quiesce_data_dir", None)
+        if callable(quiesce_fn):
+            return Path(quiesce_fn())
+        db_path = getattr(self.store, "db_path", None)
+        store_root = Path(db_path).parent if isinstance(db_path, (Path, str)) else None
+        return resolve_quiesce_data_dir(store_root)
+
     def enqueue_and_dispatch(self, job_result: Dict[str, Any]) -> Dict[str, Any]:
         if bool(job_result.get("dry_run", True)):
             return self.sender.send(job_result)
@@ -28,11 +38,12 @@ class NavReceiptOutboxService:
         if not run_id:
             raise ValueError("real NAV receipt requires run_id")
         receipt_key = f"nav:{run_id}"
-        self.store.enqueue_nav_receipt(
-            receipt_key=receipt_key,
-            payload=dict(job_result),
-        )
-        result = self.dispatch_pending(limit=1, receipt_key=receipt_key)
+        with host_quiesce_shared(data_dir=self._quiesce_data_dir()):
+            self.store.enqueue_nav_receipt(
+                receipt_key=receipt_key,
+                payload=dict(job_result),
+            )
+            result = self.dispatch_pending(limit=1, receipt_key=receipt_key)
         if result["results"]:
             return result["results"][0]
         row = self.store.get_nav_receipt(receipt_key)
@@ -66,6 +77,15 @@ class NavReceiptOutboxService:
         }
 
     def dispatch_pending(
+        self,
+        *,
+        limit: int = 100,
+        receipt_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with host_quiesce_shared(data_dir=self._quiesce_data_dir()):
+            return self._dispatch_pending_quiesced(limit=limit, receipt_key=receipt_key)
+
+    def _dispatch_pending_quiesced(
         self,
         *,
         limit: int = 100,

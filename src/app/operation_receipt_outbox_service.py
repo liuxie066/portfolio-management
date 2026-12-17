@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 from uuid import uuid4
 
 from src import config
+from src.process_lock import host_quiesce_shared, resolve_quiesce_data_dir
 
 from .cash_flow_receipt_service import CashFlowReceiptService
 from .holdings_receipt_service import HoldingsReceiptService
@@ -47,7 +49,25 @@ class OperationReceiptOutboxService:
         )
         self.renderers = renderers or default_renderers
 
+    def _quiesce_data_dir(self) -> Path:
+        quiesce_fn = getattr(self.store, "_quiesce_data_dir", None)
+        if callable(quiesce_fn):
+            return Path(quiesce_fn())
+        return resolve_quiesce_data_dir()
+
     def dispatch_pending(
+        self,
+        *,
+        limit: int = 100,
+        receipt_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with host_quiesce_shared(data_dir=self._quiesce_data_dir()):
+            return self._dispatch_pending_quiesced(
+                limit=limit,
+                receipt_key=receipt_key,
+            )
+
+    def _dispatch_pending_quiesced(
         self,
         *,
         limit: int = 100,

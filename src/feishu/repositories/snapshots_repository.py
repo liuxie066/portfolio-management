@@ -1,6 +1,7 @@
 """Repository for the Feishu holdings_snapshot table."""
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any, Dict, Iterable, List
 
 from ...domain.snapshot_contracts import (
@@ -38,6 +39,62 @@ class SnapshotsRepository:
 
     def __getattr__(self, name: str):
         return getattr(self.storage, name)
+
+    @classmethod
+    def project_holding_snapshot(cls, snapshot: HoldingSnapshot) -> HoldingSnapshot:
+        """Project a HoldingSnapshot onto Feishu's persisted wire precision and reject lossy numerics."""
+        projected = snapshot
+        if projected.avg_cost is not None:
+            persisted_avg = Decimal(str(projected.avg_cost))
+            if projected.exact_avg_cost != persisted_avg:
+                projected = projected.model_copy(update={"avg_cost": persisted_avg})
+        cls._assert_feishu_snapshot_precision(projected)
+        return projected
+
+    @staticmethod
+    def _assert_feishu_snapshot_precision(
+        snapshot: HoldingSnapshot,
+        *,
+        fields: Iterable[str] | None = None,
+    ) -> None:
+        check_fields = set(fields) if fields is not None else {
+            "quantity",
+            "price",
+            "cny_price",
+            "market_value_cny",
+            "avg_cost",
+        }
+        for field_name, wire_val, exact_val in (
+            ("quantity", snapshot.quantity, snapshot.exact_quantity),
+            ("price", snapshot.price, snapshot.exact_price),
+            ("cny_price", snapshot.cny_price, snapshot.exact_cny_price),
+            ("market_value_cny", snapshot.market_value_cny, snapshot.exact_market_value_cny),
+        ):
+            if field_name not in check_fields:
+                continue
+            persisted = Decimal(str(wire_val))
+            if exact_val != persisted:
+                raise ValueError(
+                    f"Feishu holdings_snapshot {field_name} cannot round-trip losslessly "
+                    f"through float wire representation: exact={exact_val}, "
+                    f"persisted={persisted}"
+                )
+        if "avg_cost" not in check_fields:
+            return
+        if snapshot.avg_cost is None:
+            if snapshot.exact_avg_cost is not None:
+                raise ValueError(
+                    "Feishu holdings_snapshot avg_cost disagrees between None and "
+                    f"exact_avg_cost={snapshot.exact_avg_cost}"
+                )
+            return
+        persisted_avg = Decimal(str(snapshot.avg_cost))
+        if snapshot.exact_avg_cost != persisted_avg:
+            raise ValueError(
+                "Feishu holdings_snapshot avg_cost exceeds 2-decimal persistence precision: "
+                f"exact={snapshot.exact_avg_cost}, persisted={persisted_avg}; "
+                "project snapshot rows via storage.project_holding_snapshot before planning"
+            )
 
     @staticmethod
     def _snapshot_fields(snapshot: HoldingSnapshot) -> Dict[str, Any]:
@@ -138,6 +195,8 @@ class SnapshotsRepository:
     ) -> Dict[str, Any]:
         """Apply already-authorized residual create/update/clear/delete actions."""
 
+        for row in actions.creates:
+            self._assert_feishu_snapshot_precision(row)
         current_by_record_id = {
             str(row.record_id): row for row in current if row.record_id
         }
@@ -159,6 +218,7 @@ class SnapshotsRepository:
                 )
             changed = self._changed_fields(current_row, desired)
             if changed:
+                self._assert_feishu_snapshot_precision(desired, fields=changed.keys())
                 updates.append({
                     "record_id": record_id,
                     "fields": self._to_feishu_fields(
@@ -211,7 +271,8 @@ class SnapshotsRepository:
 
         if not snapshots:
             return {"created": 0, "updated": 0, "dry_run": dry_run}
-        any_snapshot = snapshots[0]
+        projected_snapshots = [self.project_holding_snapshot(row) for row in snapshots]
+        any_snapshot = projected_snapshots[0]
         current = self.list_holding_snapshots_fresh(
             account=any_snapshot.account,
             as_of=any_snapshot.as_of,
@@ -221,7 +282,7 @@ class SnapshotsRepository:
             as_of=any_snapshot.as_of,
             target_digest="0" * 64,
             before=current,
-            desired=snapshots,
+            desired=projected_snapshots,
         )
         actions = plan.residual_actions(current)
         # Preserve historical upsert semantics: do not remove obsolete rows.

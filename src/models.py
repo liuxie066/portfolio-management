@@ -12,11 +12,11 @@
 import hashlib
 import uuid
 from datetime import date, datetime
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from enum import Enum
 from math import isfinite
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
-from typing import Optional, Dict, List, Any
+from typing import Optional, Dict, List, Any, Mapping
 
 
 # ========== 常量 ==========
@@ -27,6 +27,21 @@ DATETIME_FORMAT = '%Y-%m-%d %H:%M:%S'
 MONEY_QUANT = Decimal('0.01')
 NAV_QUANT = Decimal('0.000001')
 WEIGHT_QUANT = Decimal('0.000001')
+
+
+def _parse_exact_decimal(value: Any) -> Optional[Decimal]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    text = str(value).replace(",", "").strip()
+    if not text:
+        return None
+    try:
+        parsed = Decimal(text)
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return parsed if parsed.is_finite() else None
 
 
 def _quantize_decimal(value: Any, quant: Decimal) -> Optional[float]:
@@ -155,6 +170,137 @@ class Holding(BaseModel):
     cny_price: Optional[float] = None
     market_value_cny: Optional[float] = None
     weight: Optional[float] = None
+    # SQLite 读侧精确 Decimal 文本与版本基线（不参与兼容 JSON/model_dump 序列化）
+    _exact_decimal_state: Optional[Dict[str, Any]] = PrivateAttr(default=None)
+    _exact_quantity: Optional[Decimal] = PrivateAttr(default=None)
+    _exact_avg_cost: Optional[Decimal] = PrivateAttr(default=None)
+    _quantity_from_float: bool = PrivateAttr(default=False)
+    _avg_cost_from_float: bool = PrivateAttr(default=False)
+
+    @model_validator(mode='wrap')
+    @classmethod
+    def _capture_exact_decimals(cls, data: Any, handler: Any):
+        if isinstance(data, Holding):
+            instance = handler(data)
+            instance._exact_quantity = data._exact_quantity
+            instance._exact_avg_cost = data._exact_avg_cost
+            instance._quantity_from_float = data._quantity_from_float
+            instance._avg_cost_from_float = data._avg_cost_from_float
+            if isinstance(data._exact_decimal_state, Mapping):
+                instance._exact_decimal_state = dict(data._exact_decimal_state)
+            return instance
+
+        raw_map = data if isinstance(data, Mapping) else {}
+        has_raw_qty = "quantity" in raw_map
+        raw_qty = raw_map.get("quantity")
+        has_raw_avg = "avg_cost" in raw_map
+        raw_avg = raw_map.get("avg_cost")
+        instance = handler(data)
+        if has_raw_qty and raw_qty is not None:
+            parsed_qty = _parse_exact_decimal(raw_qty)
+            if parsed_qty is not None:
+                instance._exact_quantity = parsed_qty
+                instance._quantity_from_float = isinstance(raw_qty, float)
+        if has_raw_avg:
+            if raw_avg is None or raw_avg == "":
+                instance._exact_avg_cost = None
+                instance._avg_cost_from_float = False
+            else:
+                parsed_avg = _parse_exact_decimal(raw_avg)
+                if parsed_avg is not None:
+                    instance._exact_avg_cost = parsed_avg
+                    instance._avg_cost_from_float = isinstance(raw_avg, float)
+        return instance
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "quantity":
+            parsed = _parse_exact_decimal(value)
+            from_float = isinstance(value, float)
+            compat_val = float(parsed) if isinstance(value, (Decimal, str)) and parsed is not None else value
+            super().__setattr__(name, compat_val)
+            super().__setattr__("_exact_quantity", parsed)
+            super().__setattr__("_quantity_from_float", from_float)
+            return
+        if name == "avg_cost":
+            if value is None or value == "":
+                super().__setattr__(name, None)
+                super().__setattr__("_exact_avg_cost", None)
+                super().__setattr__("_avg_cost_from_float", False)
+                return
+            parsed = _parse_exact_decimal(value)
+            from_float = isinstance(value, float)
+            compat_val = (
+                _quantize_decimal(parsed, MONEY_QUANT)
+                if isinstance(value, (Decimal, str)) and parsed is not None
+                else value
+            )
+            super().__setattr__(name, compat_val)
+            super().__setattr__("_exact_avg_cost", parsed)
+            super().__setattr__("_avg_cost_from_float", from_float)
+            return
+        super().__setattr__(name, value)
+
+    def model_copy(self, *, update: Optional[Mapping[str, Any]] = None, deep: bool = False) -> "Holding":
+        update_dict = dict(update) if update else None
+        raw_qty = None
+        has_qty = False
+        raw_avg = None
+        has_avg = False
+        if update_dict is not None:
+            if "quantity" in update_dict:
+                has_qty = True
+                raw_qty = update_dict["quantity"]
+                parsed = _parse_exact_decimal(raw_qty)
+                if isinstance(raw_qty, (Decimal, str)) and parsed is not None:
+                    update_dict["quantity"] = float(parsed)
+            if "avg_cost" in update_dict:
+                has_avg = True
+                raw_avg = update_dict["avg_cost"]
+                if raw_avg is None or raw_avg == "":
+                    update_dict["avg_cost"] = None
+                else:
+                    parsed = _parse_exact_decimal(raw_avg)
+                    if isinstance(raw_avg, (Decimal, str)) and parsed is not None:
+                        update_dict["avg_cost"] = _quantize_decimal(parsed, MONEY_QUANT)
+        copied = super().model_copy(update=update_dict, deep=deep)
+        copied._exact_quantity = self._exact_quantity
+        copied._exact_avg_cost = self._exact_avg_cost
+        copied._quantity_from_float = self._quantity_from_float
+        copied._avg_cost_from_float = self._avg_cost_from_float
+        if isinstance(self._exact_decimal_state, Mapping):
+            copied._exact_decimal_state = dict(self._exact_decimal_state)
+        if has_qty:
+            copied._exact_quantity = _parse_exact_decimal(raw_qty)
+            copied._quantity_from_float = isinstance(raw_qty, float)
+        if has_avg:
+            if raw_avg is None or raw_avg == "":
+                copied._exact_avg_cost = None
+                copied._avg_cost_from_float = False
+            else:
+                copied._exact_avg_cost = _parse_exact_decimal(raw_avg)
+                copied._avg_cost_from_float = isinstance(raw_avg, float)
+        return copied
+
+    @property
+    def exact_quantity(self) -> Decimal:
+        if self._exact_quantity is not None:
+            return self._exact_quantity
+        state = self._exact_decimal_state
+        if isinstance(state, Mapping) and state.get("quantity") is not None:
+            return Decimal(str(state["quantity"]))
+        return Decimal(str(self.quantity))
+
+    @property
+    def exact_avg_cost(self) -> Optional[Decimal]:
+        if self.avg_cost is None and self._exact_avg_cost is None:
+            return None
+        if self._exact_avg_cost is not None:
+            return self._exact_avg_cost
+        state = self._exact_decimal_state
+        if isinstance(state, Mapping) and "avg_cost" in state:
+            raw = state["avg_cost"]
+            return Decimal(str(raw)) if raw is not None else None
+        return Decimal(str(self.avg_cost)) if self.avg_cost is not None else None
 
     @field_validator('broker', mode='before')
     @classmethod
@@ -417,6 +563,127 @@ class NAVHistory(BaseModel):
 
     # 扩展计算数据（各年份明细等）
     details: Optional[Dict[str, Any]] = None
+    # 精确 Decimal 汇总（仅用于 SQLite 精确持久化与域内计算，不改变兼容 float/JSON 契约）
+    _exact_values: Dict[str, tuple[float, Decimal]] = PrivateAttr(default_factory=dict)
+
+    @classmethod
+    def _nav_field_quants(cls) -> Dict[str, Decimal]:
+        return {
+            'total_value': MONEY_QUANT,
+            'cash_value': MONEY_QUANT,
+            'stock_value': MONEY_QUANT,
+            'fund_value': MONEY_QUANT,
+            'cn_stock_value': MONEY_QUANT,
+            'us_stock_value': MONEY_QUANT,
+            'hk_stock_value': MONEY_QUANT,
+            'shares': MONEY_QUANT,
+            'cash_flow': MONEY_QUANT,
+            'share_change': MONEY_QUANT,
+            'pnl': MONEY_QUANT,
+            'mtd_pnl': MONEY_QUANT,
+            'ytd_pnl': MONEY_QUANT,
+            'nav': NAV_QUANT,
+            'mtd_nav_change': NAV_QUANT,
+            'ytd_nav_change': NAV_QUANT,
+            'stock_weight': WEIGHT_QUANT,
+            'cash_weight': WEIGHT_QUANT,
+        }
+
+    @model_validator(mode='wrap')
+    @classmethod
+    def _capture_nav_exact_decimals(cls, data: Any, handler: Any):
+        if isinstance(data, NAVHistory):
+            instance = handler(data)
+            instance._exact_values = dict(data._exact_values)
+            return instance
+
+        raw_map = data if isinstance(data, Mapping) else {}
+        quants = cls._nav_field_quants()
+        captured: Dict[str, Decimal] = {}
+        for field_name, quant in quants.items():
+            if field_name not in raw_map:
+                continue
+            raw_val = raw_map.get(field_name)
+            if isinstance(raw_val, (Decimal, str, int)) and not isinstance(raw_val, bool):
+                parsed = _parse_exact_decimal(raw_val)
+                if parsed is not None:
+                    captured[field_name] = parsed.quantize(quant, rounding=ROUND_HALF_UP)
+
+        instance = handler(data)
+        exact_store: Dict[str, tuple[float, Decimal]] = {}
+        for field_name, exact_dec in captured.items():
+            compat_val = getattr(instance, field_name, None)
+            if compat_val is not None:
+                exact_store[field_name] = (float(compat_val), exact_dec)
+        instance._exact_values = exact_store
+        return instance
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        quants = self._nav_field_quants()
+        if name in quants:
+            quant = quants[name]
+            if isinstance(value, (Decimal, str)) and not isinstance(value, bool):
+                parsed = _parse_exact_decimal(value)
+                if parsed is not None:
+                    exact = parsed.quantize(quant, rounding=ROUND_HALF_UP)
+                    compat = float(exact)
+                    super().__setattr__(name, compat)
+                    self._exact_values[name] = (compat, exact)
+                    return
+            super().__setattr__(name, value)
+            self._exact_values.pop(name, None)
+            return
+        super().__setattr__(name, value)
+
+    def model_copy(
+        self,
+        *,
+        update: Optional[Mapping[str, Any]] = None,
+        deep: bool = False,
+    ) -> "NAVHistory":
+        quants = self._nav_field_quants()
+        update_dict = dict(update) if update else None
+        updated_exact: Dict[str, Optional[Decimal]] = {}
+        if update_dict is not None:
+            for field_name, quant in quants.items():
+                if field_name not in update_dict:
+                    continue
+                raw_val = update_dict[field_name]
+                if raw_val is None:
+                    updated_exact[field_name] = None
+                elif isinstance(raw_val, (Decimal, str, int)) and not isinstance(raw_val, bool):
+                    parsed = _parse_exact_decimal(raw_val)
+                    if parsed is not None:
+                        exact = parsed.quantize(quant, rounding=ROUND_HALF_UP)
+                        update_dict[field_name] = float(exact)
+                        updated_exact[field_name] = exact
+                    else:
+                        updated_exact[field_name] = None
+                else:
+                    updated_exact[field_name] = None
+        copied = super().model_copy(update=update_dict, deep=deep)
+        exact_store = dict(self._exact_values)
+        for field_name, exact_dec in updated_exact.items():
+            if exact_dec is None:
+                exact_store.pop(field_name, None)
+            else:
+                compat_val = getattr(copied, field_name, None)
+                if compat_val is not None:
+                    exact_store[field_name] = (float(compat_val), exact_dec)
+                else:
+                    exact_store.pop(field_name, None)
+        copied._exact_values = exact_store
+        return copied
+
+    def exact_decimal(self, field_name: str) -> Optional[Decimal]:
+        """Return exact Decimal for a NAV field when preserved, else fall back to float value."""
+        cur = getattr(self, field_name, None)
+        if cur is None:
+            return None
+        stored = self._exact_values.get(field_name)
+        if stored is not None and stored[0] == cur:
+            return stored[1]
+        return Decimal(str(cur))
 
     @field_validator(
         'total_value', 'cash_value', 'stock_value', 'fund_value',

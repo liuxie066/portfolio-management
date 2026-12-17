@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -266,8 +267,10 @@ def test_contending_worker_can_stop_without_acquiring_lock(store):
 @pytest.mark.parametrize("stop_during_outage", [False, True])
 def test_lock_permission_outage_retries_same_worker_or_stops(store, caplog, stop_during_outage):
     lock_dir = store.db_path.parent / "locks"
-    lock_dir.mkdir()
-    lock_dir.chmod(0o000)
+    lock_dir.mkdir(exist_ok=True)
+    worker_lock_file = lock_dir / f"{hashlib.sha256(WORKER_LOCK_KEY.encode('utf-8')).hexdigest()}.lock"
+    worker_lock_file.touch()
+    worker_lock_file.chmod(0o000)
     service = service_for(store)
     try:
         with running_worker(store, service.refresh_futu_holdings) as (worker, thread):
@@ -286,12 +289,12 @@ def test_lock_permission_outage_retries_same_worker_or_stops(store, caplog, stop
                 assert not thread.is_alive()
                 assert state(store) == "pending"
             else:
-                lock_dir.chmod(0o700)
+                worker_lock_file.chmod(0o600)
                 wait_for(lambda: state(store) == "completed")
                 assert thread.is_alive()
                 service.refresh_futu_holdings.assert_called_once_with(**IDENTITY)
     finally:
-        lock_dir.chmod(0o700)
+        worker_lock_file.chmod(0o600)
 
 
 def test_db_locked_admission_is_503_not_accepted(store):

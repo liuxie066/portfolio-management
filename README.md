@@ -365,7 +365,13 @@ sudo scripts/install.sh --apply --enable-quality-timer
 - `FEISHU_LISTENER_APP_ID`
 - `FEISHU_APP_TOKEN`
 
-> **当前阶段存储边界说明（PR-1）**：当前 `storage.backend: sqlite` 已支持 `pm config inspect` / `pm config doctor` 分维度配置验收；实际构造存储时 `create_storage()` 会显式以 `STORAGE_BACKEND_NOT_IMPLEMENTED` 拒绝（SQLite 存储引擎将在后续切片实现），且飞书多维表专用入口（事件监听、持仓变更监控、多维表架构迁移）在 `sqlite` 模式下显式以 `FEISHU_BACKEND_REQUIRED` 拒绝。
+> **当前阶段存储边界说明（PR-2）**：`storage.backend: sqlite` 已实现本地 WAL SQLite 主库引擎与单事务 NAV+快照写入，但**普通启动与 `create_storage()` 不会静默建库**（缺库或结构漂移会显式报错拒绝）。
+>
+> - **冷启动建账**：需先在配置中设定一致的 `cash_flow.effects.cutover_date`（`PM_CASH_FLOW_EFFECTS_CUTOVER_DATE`），并在无遗留账务队列/证据的空目录显式运行 `./pm storage init --backend sqlite --cutover-date YYYY-MM-DD --confirm`，在宿主静止锁内一次性创建权限 `0600` 的三库（`portfolio.sqlite3`、`cash_flow_effects.sqlite3`、`pm_operation_state.sqlite3`，`write_seq=0`），拒绝混合初始化、遗留账务队列或覆盖非空目录。
+> - **只读导出**：`./pm storage export-readonly --out <file>.sqlite3` 仅产出只读分析/导入快照与 `.sha256`，禁止直接替换运行目录续写。
+> - **一致恢复集备份（维护窗）**：`./pm storage backup --mode consistent-recovery --out <dir> --quiesce-mode maintenance --timeout 30` **必须先停止常驻服务与定时器**，再持有 `${PM_DATA_DIR}/locks/host-quiesce.lock` `LOCK_EX` 同步采集三库、证据文件与 `manifest.json`；当前阶段 `--quiesce-mode online` 显式以 `ONLINE_QUIESCE_NOT_ENABLED` 拒绝（需后续 PR-5 API 静默屏障就绪）。
+> - **空目录恢复验收**：`./pm storage restore --from <dir> --target-data-dir <empty_dir> [--expected-manifest-sha256 <sha>]` 默认 `--verify-only`，加 `--apply --confirm` 恢复到空目录并清除旧质量状态，随后须运行 `./pm quality refresh`。
+> - **飞书专用入口**：飞书多维表专用入口（事件监听、持仓变更监控、多维表架构迁移）在 `sqlite` 模式下仍显式以 `FEISHU_BACKEND_REQUIRED` 拒绝。
 
 ## 代码边界
 
