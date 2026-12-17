@@ -969,64 +969,167 @@ def cmd_cash_flow_reconcile(args):
         rate_date = None
 
     def direct():
+        from contextlib import ExitStack
         from src.app.cash_flow_effect_service import CashFlowEffectService
         from src.app.operation_state_store import OperationStateStore
+        from src.process_lock import cash_flow_record_lock_key, host_quiesce_shared, process_lock
         from src.storage import create_storage
 
         operation_store = None
-        if manual_evidence and bool(args.apply):
-            operation_store = OperationStateStore()
         storage = create_storage()
-        result = storage.reconcile_cash_flows(
-            account=getattr(args, "account", None),
-            dry_run=not bool(args.apply),
-            record_id=getattr(args, "record_id", None),
-            manual_exchange_rate=getattr(args, "exchange_rate", None),
-            rate_date=rate_date,
-            rate_source=getattr(args, "rate_source", None),
-        )
-        if manual_evidence and bool(args.apply):
-            if result.get("success") is False:
-                return result
-            rows = [
-                row
-                for row in result.get("rows") or []
-                if row.get("record_id") == args.record_id
-                and row.get("status") != "error"
-            ]
-            if len(rows) != 1:
-                raise RuntimeError(
-                    "manual FX confirmation requires exactly one valid cash_flow row"
+        with ExitStack() as lock_stack:
+            if manual_evidence and bool(args.apply) and getattr(args, "record_id", None):
+                cleaned_rid = str(args.record_id).strip()
+                lock_stack.enter_context(host_quiesce_shared())
+                lock_stack.enter_context(
+                    process_lock(cash_flow_record_lock_key(cleaned_rid))
                 )
-            row = rows[0]
-            evidence = dict(row.get("fx_evidence") or {})
-            if evidence.get("exchange_rate_evidence_type") != "manual_supplement":
-                raise RuntimeError("manual FX confirmation lacks local evidence payload")
-            generated_fingerprint = str(
-                row.get("generated_fingerprint") or ""
-            ).strip()
-            if (
-                row.get("completion_state") != "completed"
-                or not bool(row.get("readback_verified"))
-                or not generated_fingerprint
-            ):
-                raise RuntimeError(
-                    "manual FX confirmation refused: Feishu readback does not "
-                    "match the applied reconciliation"
-                )
-            confirmation_id = operation_store.record_fx_confirmation(
-                confirmation_id=uuid4().hex,
-                record_id=str(row["record_id"]),
-                source_hash=generated_fingerprint,
-                exchange_rate=str(row["exchange_rate"]),
-                exchange_rate_date=str(evidence["exchange_rate_date"]),
-                exchange_rate_source=str(evidence["exchange_rate_source"]),
-                exchange_rate_evidence_type=str(evidence["exchange_rate_evidence_type"]),
-                cny_amount=str(row["cny_amount"]),
-                confirmation=CashFlowEffectService._operator_context(),
+                # Preflight existing FX confirmation under the record lock BEFORE mutating primary storage
+                # so a conflicting manual correction fails closed without altering primary DB amounts.
+                preflight_store = None
+                resolve_ro = getattr(OperationStateStore, "resolve_db_path_read_only", None)
+                if callable(resolve_ro):
+                    ro_path = resolve_ro()
+                    if ro_path.exists():
+                        preflight_store = OperationStateStore(db_path=ro_path, read_only=True)
+                elif callable(getattr(OperationStateStore, "latest_fx_confirmation", None)):
+                    operation_store = OperationStateStore()
+                    preflight_store = operation_store
+                if (
+                    preflight_store is not None
+                    and callable(getattr(preflight_store, "latest_fx_confirmation", None))
+                    and callable(getattr(preflight_store, "check_fx_confirmation_compatible", None))
+                ):
+                    existing_fx = preflight_store.latest_fx_confirmation(cleaned_rid)
+                    if existing_fx is not None:
+                        preview = storage.reconcile_cash_flows(
+                            account=getattr(args, "account", None),
+                            dry_run=True,
+                            record_id=cleaned_rid,
+                            manual_exchange_rate=getattr(args, "exchange_rate", None),
+                            rate_date=rate_date,
+                            rate_source=getattr(args, "rate_source", None),
+                        )
+                        if preview.get("success") is False:
+                            return preview
+                        preview_rows = [
+                            row
+                            for row in preview.get("rows") or []
+                            if row.get("record_id") == cleaned_rid
+                            and row.get("status") != "error"
+                        ]
+                        if len(preview_rows) != 1:
+                            raise RuntimeError(
+                                "manual FX confirmation requires exactly one valid cash_flow row"
+                            )
+                        prow = preview_rows[0]
+                        pevid = dict(prow.get("fx_evidence") or {})
+                        pfp = str(
+                            prow.get("generated_fingerprint")
+                            or prow.get("expected_generated_fingerprint")
+                            or ""
+                        ).strip()
+                        if (
+                            pevid.get("exchange_rate_evidence_type") != "manual_supplement"
+                            or not pfp
+                        ):
+                            raise RuntimeError("manual FX confirmation lacks local evidence payload")
+                        preflight_row_dict = {
+                            "record_id": str(prow["record_id"]),
+                            "flow_date": str(prow.get("flow_date") or pevid["exchange_rate_date"]),
+                            "exchange_rate": str(prow["exchange_rate"]),
+                            "cny_amount": str(prow["cny_amount"]),
+                            "generated_fingerprint": pfp,
+                        }
+                        preflight_store.check_fx_confirmation_compatible(
+                            record_id=str(prow["record_id"]),
+                            row=preflight_row_dict,
+                            source_hash=pfp,
+                            exchange_rate=str(prow["exchange_rate"]),
+                            exchange_rate_date=str(pevid["exchange_rate_date"]),
+                            exchange_rate_source=str(pevid["exchange_rate_source"]),
+                            exchange_rate_evidence_type=str(pevid["exchange_rate_evidence_type"]),
+                            cny_amount=str(prow["cny_amount"]),
+                        )
+            result = storage.reconcile_cash_flows(
+                account=getattr(args, "account", None),
+                dry_run=not bool(args.apply),
+                record_id=getattr(args, "record_id", None),
+                manual_exchange_rate=getattr(args, "exchange_rate", None),
+                rate_date=rate_date,
+                rate_source=getattr(args, "rate_source", None),
             )
-            result = dict(result)
-            result["fx_confirmation_id"] = confirmation_id
+            if manual_evidence and bool(args.apply):
+                if result.get("success") is False:
+                    return result
+                rows = [
+                    row
+                    for row in result.get("rows") or []
+                    if row.get("record_id") == args.record_id
+                    and row.get("status") != "error"
+                ]
+                if len(rows) != 1:
+                    raise RuntimeError(
+                        "manual FX confirmation requires exactly one valid cash_flow row"
+                    )
+                row = rows[0]
+                evidence = dict(row.get("fx_evidence") or {})
+                if evidence.get("exchange_rate_evidence_type") != "manual_supplement":
+                    raise RuntimeError("manual FX confirmation lacks local evidence payload")
+                generated_fingerprint = str(
+                    row.get("generated_fingerprint") or ""
+                ).strip()
+                if (
+                    row.get("completion_state") != "completed"
+                    or not bool(row.get("readback_verified"))
+                    or not generated_fingerprint
+                ):
+                    raise RuntimeError(
+                        "manual FX confirmation refused: Feishu readback does not "
+                        "match the applied reconciliation"
+                    )
+                fx_row_dict = {
+                    "record_id": str(row["record_id"]),
+                    "flow_date": str(row.get("flow_date") or evidence["exchange_rate_date"]),
+                    "exchange_rate": str(row["exchange_rate"]),
+                    "cny_amount": str(row["cny_amount"]),
+                    "generated_fingerprint": generated_fingerprint,
+                }
+                if operation_store is None:
+                    operation_store = OperationStateStore()
+                atomic_record = getattr(
+                    operation_store,
+                    "record_fx_confirmation_if_absent_or_matching",
+                    None,
+                )
+                if callable(atomic_record):
+                    fx_res = atomic_record(
+                        confirmation_id=uuid4().hex,
+                        record_id=str(row["record_id"]),
+                        row=fx_row_dict,
+                        source_hash=generated_fingerprint,
+                        exchange_rate=str(row["exchange_rate"]),
+                        exchange_rate_date=str(evidence["exchange_rate_date"]),
+                        exchange_rate_source=str(evidence["exchange_rate_source"]),
+                        exchange_rate_evidence_type=str(evidence["exchange_rate_evidence_type"]),
+                        cny_amount=str(row["cny_amount"]),
+                        confirmation=CashFlowEffectService._operator_context(),
+                    )
+                    confirmation_id = fx_res["confirmation_id"]
+                else:
+                    confirmation_id = operation_store.record_fx_confirmation(
+                        confirmation_id=uuid4().hex,
+                        record_id=str(row["record_id"]),
+                        source_hash=generated_fingerprint,
+                        exchange_rate=str(row["exchange_rate"]),
+                        exchange_rate_date=str(evidence["exchange_rate_date"]),
+                        exchange_rate_source=str(evidence["exchange_rate_source"]),
+                        exchange_rate_evidence_type=str(evidence["exchange_rate_evidence_type"]),
+                        cny_amount=str(row["cny_amount"]),
+                        confirmation=CashFlowEffectService._operator_context(),
+                    )
+                result = dict(result)
+                result["fx_confirmation_id"] = confirmation_id
         return result
 
     res = _call_backend(args, direct)
@@ -1278,6 +1381,46 @@ def cmd_cash_flow_effects_audit(args):
     def direct():
         _, _, service = _cash_flow_effect_components()
         return service.audit(account=args.account)
+
+    result = _call_backend(args, direct)
+    _dump(result, args.json)
+    return result
+
+
+def cmd_cash_flow_effects_recover(args):
+    is_apply = bool(getattr(args, "apply", False))
+    is_confirm = bool(getattr(args, "confirm", False))
+    if is_apply and not is_confirm:
+        raise SystemExit("cash-flow effects recover --apply requires --confirm")
+
+    def direct():
+        _, _, service = _cash_flow_effect_components()
+        return service.recover(
+            args.effect_id,
+            dry_run=not is_apply,
+            confirm=is_confirm,
+        )
+
+    result = _call_backend(args, direct)
+    _dump(result, args.json)
+    return result
+
+
+def cmd_cash_flow_effects_resolve_legacy_applying(args):
+    is_confirm = bool(getattr(args, "confirm", False))
+    is_dry_run = bool(getattr(args, "dry_run", False)) or not is_confirm
+
+    def direct():
+        _, _, service = _cash_flow_effect_components()
+        return service.resolve_legacy_applying(
+            args.effect_id,
+            decision=args.decision,
+            reason=args.reason,
+            observed_snapshot_digest=getattr(args, "observed_snapshot_digest", None),
+            observed_balance=getattr(args, "observed_balance", None),
+            dry_run=is_dry_run,
+            confirm=is_confirm and not bool(getattr(args, "dry_run", False)),
+        )
 
     result = _call_backend(args, direct)
     _dump(result, args.json)
@@ -1566,6 +1709,8 @@ def cmd_daily_job(args):
             "run_id": getattr(args, "run_id", None),
             "valuation_ref": getattr(args, "valuation_ref", None),
         }
+        if bool(getattr(args, "include_disabled_accounts", False)):
+            kwargs["include_disabled_accounts"] = True
         if getattr(args, "sync_futu_dry_run", None) is not None:
             kwargs["sync_futu_dry_run"] = bool(args.sync_futu_dry_run)
         return {key: value for key, value in kwargs.items() if value is not None}
@@ -2293,6 +2438,7 @@ def build_parser() -> argparse.ArgumentParser:
         subparser.add_argument("--sync-futu-dry-run", dest="sync_futu_dry_run", action="store_true", default=None, help="preview Futu CASH observation/MMF sync without writes")
         subparser.add_argument("--sync-futu-write", dest="sync_futu_dry_run", action="store_false", help="persist MMF sync and CASH reconciliation observations when NAV is also writing")
         subparser.add_argument("--force-non-business-day", action="store_true", help="run even when calendar marks the NAV date non-business")
+        subparser.add_argument("--include-disabled-accounts", action="store_true", help="include archived or nav_enabled=0 accounts in daily NAV job")
         subparser.add_argument("--run-id", default=None, help="operator-supplied run id for tracing")
         subparser.add_argument(
             "--valuation-ref",
@@ -2739,6 +2885,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_effects_audit.add_argument("--account", required=True)
     p_effects_audit.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p_effects_audit.set_defaults(func=cmd_cash_flow_effects_audit)
+
+    p_effects_recover = cash_flow_effects_sub.add_parser(
+        "recover",
+        help="deterministic SQLite receipt recovery for an applying cash_flow effect",
+    )
+    p_effects_recover.add_argument("--effect-id", required=True)
+    p_effects_recover.add_argument("--apply", action="store_true", help="apply recovery transition (default dry-run)")
+    p_effects_recover.add_argument("--confirm", action="store_true", help="required with --apply")
+    p_effects_recover.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_effects_recover.set_defaults(func=cmd_cash_flow_effects_recover)
+
+    p_effects_resolve_legacy = cash_flow_effects_sub.add_parser(
+        "resolve-legacy-applying",
+        help="per-target audited manual resolution for legacy Feishu applying effects",
+    )
+    p_effects_resolve_legacy.add_argument("--effect-id", required=True)
+    p_effects_resolve_legacy.add_argument(
+        "--decision",
+        required=True,
+        choices=("mark_applied", "mark_stale", "mark_compensation_pending"),
+    )
+    p_effects_resolve_legacy.add_argument("--observed-snapshot-digest")
+    p_effects_resolve_legacy.add_argument("--observed-balance")
+    p_effects_resolve_legacy.add_argument("--reason", required=True)
+    p_effects_resolve_legacy.add_argument("--dry-run", action="store_true", help="preview only (default unless --confirm)")
+    p_effects_resolve_legacy.add_argument("--confirm", action="store_true", help="apply audited resolution")
+    p_effects_resolve_legacy.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_effects_resolve_legacy.set_defaults(func=cmd_cash_flow_effects_resolve_legacy_applying)
 
     p_effects_backup = cash_flow_effects_sub.add_parser(
         "backup",

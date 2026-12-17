@@ -12,10 +12,16 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Callable, Dict, Optional
 
 from src import config
+from src.domain.broker_policy import (
+    BrokerPolicyError,
+    find_account_broker_conflicts,
+    normalize_broker_identity,
+)
 from src.domain.cash_flow_contracts import (
     CompletedCashFlowFacts,
     RawCashFlowRecord,
 )
+from src.storage.sqlite.connection import validate_holding_quantity
 from src.domain.holding_mutations import (
     HOLDING_REQUIRED_VALUE_FIELDS,
     HoldingTarget,
@@ -31,7 +37,7 @@ from src.models import (
     CashFlow,
     Holding,
 )
-from src.process_lock import account_lock_key, process_lock
+from src.process_lock import account_lock_key, host_quiesce_shared, process_lock
 from src.time_utils import bj_now_naive, bj_today
 
 from .business_calendar_service import BusinessCalendarService
@@ -43,7 +49,12 @@ from .cash_flow_effect_store import (
     sha256_json,
     verify_effect_source_digest,
 )
-from .compensation_service import CompensationService
+from .compensation_service import (
+    CompensationService,
+    cash_flow_compensation_has_sqlite_evidence,
+    cash_flow_compensation_lacks_backend_provenance,
+    compensation_target_has_sqlite_evidence,
+)
 from .futu_sync_evidence import FutuSyncEvidenceStore
 from .nav_finality import evaluate_nav_finality
 
@@ -60,6 +71,39 @@ CASH_NAMES = {
     "HKD": "港币现金",
 }
 FUTU_BROKER = "富途"
+_PROTECTED_INFLIGHT_STATES = frozenset({"applying", "compensation_pending"})
+_FUTU_POSTING_CLAIMED_STATES = frozenset({
+    "record_only",
+    "applied",
+    "applying",
+    "compensation_pending",
+})
+_SQLITE_RECOVERY_CONFLICT_OP = "CASH_FLOW_EFFECT_SQLITE_RECOVERY_CONFLICT"
+
+
+class CashFlowEffectConflictError(ValueError):
+    """Structured conflict / guard error for cash-flow effect state transitions."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str,
+        status_code: int = 409,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self.code = code
+        self.status_code = int(status_code)
+        self.details = dict(details or {})
+        super().__init__(f"{code}: {message}")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "code": self.code,
+            "status_code": self.status_code,
+            "error": str(self),
+            **({"details": dict(self.details)} if self.details else {}),
+        }
 
 
 def observe_futu_cash_result(
@@ -665,7 +709,7 @@ class CashFlowEffectService:
                     changed_effect_ids.append(latest["effect_id"])
                     changed += 1
                 continue
-            if latest and latest["state"] == "compensation_pending":
+            if latest and latest["state"] in _PROTECTED_INFLIGHT_STATES:
                 if self._defer_source_change(
                     latest,
                     new_source_hash=source_hash,
@@ -719,7 +763,7 @@ class CashFlowEffectService:
                 "contract": HASH_CONTRACT_VERSION,
                 "source": deletion_source,
             })
-            if latest["state"] == "compensation_pending":
+            if latest["state"] in _PROTECTED_INFLIGHT_STATES:
                 if self._defer_source_change(
                     latest,
                     new_source_hash=deletion_hash,
@@ -843,7 +887,7 @@ class CashFlowEffectService:
             )
             for effect in self.store.list_effects(
                 latest_only=True,
-                states={"compensation_pending"},
+                states=_PROTECTED_INFLIGHT_STATES,
             )
             for target in (effect.get("targets") or [])
             if isinstance(target, dict)
@@ -878,13 +922,31 @@ class CashFlowEffectService:
                 if previous is not None:
                     self._verified_effect_source(previous)
                 try:
-                    for _operation_source, delta in self._cash_flow_operations(effect):
-                        active_cash_flow_net[identity] += self._decimal(delta)
+                    for operation_source, delta in self._cash_flow_operations(effect):
+                        op_ccy = str(operation_source.get("currency") or "").upper()
+                        if op_ccy not in CASH_ASSETS:
+                            continue
+                        op_identity = self._identity(
+                            CASH_ASSETS[op_ccy],
+                            operation_source["account"],
+                            operation_source["broker"],
+                        )
+                        active_cash_flow_identities.add(op_identity)
+                        active_cash_flow_net[op_identity] += self._decimal(delta)
                 except (TypeError, ValueError):
                     continue
             else:
-                for _operation_source, delta in self._cash_flow_operations(effect):
-                    active_cash_flow_net[identity] += self._decimal(delta)
+                for operation_source, delta in self._cash_flow_operations(effect):
+                    op_ccy = str(operation_source.get("currency") or "").upper()
+                    if op_ccy not in CASH_ASSETS:
+                        continue
+                    op_identity = self._identity(
+                        CASH_ASSETS[op_ccy],
+                        operation_source["account"],
+                        operation_source["broker"],
+                    )
+                    active_cash_flow_identities.add(op_identity)
+                    active_cash_flow_net[op_identity] += self._decimal(delta)
         changed = 0
         changed_effect_ids: list[str] = []
         for identity in sorted(set(cash_holdings) | set(known)):
@@ -938,7 +1000,20 @@ class CashFlowEffectService:
                     f"holding:{identity}",
                     effect_kind="cash_holding_external_change",
                 )
-                resolvable_states = UNRESOLVED_STATES - {"compensation_pending"}
+                if latest and latest["state"] in _PROTECTED_INFLIGHT_STATES:
+                    if self._defer_source_change(
+                        latest,
+                        new_source_hash=f"observation_matches:{observed_hash}",
+                        new_source={
+                            "observed_amount": observed_amount,
+                            "observed_hash": observed_hash,
+                            "reason": "observation_matches_during_inflight",
+                        },
+                    ):
+                        changed_effect_ids.append(latest["effect_id"])
+                        changed += 1
+                    continue
+                resolvable_states = UNRESOLVED_STATES - _PROTECTED_INFLIGHT_STATES
                 if latest and latest["state"] in resolvable_states:
                     self.store.update_effect(
                         latest["effect_id"],
@@ -991,8 +1066,16 @@ class CashFlowEffectService:
             if broker != FUTU_BROKER:
                 if (
                     existing_external
-                    and existing_external["state"] == "compensation_pending"
+                    and existing_external["state"] in _PROTECTED_INFLIGHT_STATES
                 ):
+                    if existing_external["source_hash"] != source_hash:
+                        if self._defer_source_change(
+                            existing_external,
+                            new_source_hash=source_hash,
+                            new_source=source,
+                        ):
+                            changed_effect_ids.append(existing_external["effect_id"])
+                            changed += 1
                     continue
                 confirmation = {
                     "method": "automatic_policy",
@@ -1020,7 +1103,7 @@ class CashFlowEffectService:
                         event_payload={"holding_identity": identity},
                         expected_states=(
                             TERMINAL_STATES
-                            | (UNRESOLVED_STATES - {"compensation_pending"})
+                            | (UNRESOLVED_STATES - _PROTECTED_INFLIGHT_STATES)
                         ),
                     )
                     changed_effect_ids.append(accepted["effect_id"])
@@ -1058,7 +1141,7 @@ class CashFlowEffectService:
                 continue
             if (
                 existing_external
-                and existing_external["state"] == "compensation_pending"
+                and existing_external["state"] in _PROTECTED_INFLIGHT_STATES
             ):
                 if self._defer_source_change(
                     existing_external,
@@ -1220,7 +1303,7 @@ class CashFlowEffectService:
         })
         if source_hash == effect["source_hash"]:
             return source, source_hash, mode, None
-        if effect["state"] == "compensation_pending":
+        if effect["state"] in _PROTECTED_INFLIGHT_STATES:
             self._defer_source_change(
                 effect,
                 new_source_hash=source_hash,
@@ -1323,7 +1406,7 @@ class CashFlowEffectService:
                         current_reconciliation
                         and current_reconciliation["state"] in UNRESOLVED_STATES
                     ):
-                        if current_reconciliation["state"] == "compensation_pending":
+                        if current_reconciliation["state"] in _PROTECTED_INFLIGHT_STATES:
                             if self._defer_source_change(
                                 current_reconciliation,
                                 new_source_hash=(
@@ -1343,7 +1426,7 @@ class CashFlowEffectService:
                                 event_payload={
                                     "cash_flow_effect_id": competing[-1]["effect_id"]
                                 },
-                                expected_states=UNRESOLVED_STATES,
+                                expected_states=UNRESOLVED_STATES - _PROTECTED_INFLIGHT_STATES,
                             )
                     suppressed += 1
                     continue
@@ -1358,7 +1441,7 @@ class CashFlowEffectService:
                         current_reconciliation
                         and current_reconciliation["state"] in UNRESOLVED_STATES
                     ):
-                        if current_reconciliation["state"] == "compensation_pending":
+                        if current_reconciliation["state"] in _PROTECTED_INFLIGHT_STATES:
                             if self._defer_source_change(
                                 current_reconciliation,
                                 new_source_hash=f"observation_matches:{observed}",
@@ -1376,7 +1459,7 @@ class CashFlowEffectService:
                                 state="applied",
                                 event_type="resolved_by_observation",
                                 event_payload={"observed_target": observed},
-                                expected_states=UNRESOLVED_STATES,
+                                expected_states=UNRESOLVED_STATES - _PROTECTED_INFLIGHT_STATES,
                             )
                             resolved += 1
                     continue
@@ -1387,7 +1470,7 @@ class CashFlowEffectService:
                 })
                 if (
                     current_reconciliation
-                    and current_reconciliation["state"] == "compensation_pending"
+                    and current_reconciliation["state"] in _PROTECTED_INFLIGHT_STATES
                     and current_reconciliation["source_hash"] != source_hash
                 ):
                     if self._defer_source_change(
@@ -1396,6 +1479,12 @@ class CashFlowEffectService:
                         new_source=source,
                     ):
                         deferred += 1
+                    effects.append(current_reconciliation)
+                    continue
+                if (
+                    current_reconciliation
+                    and current_reconciliation["state"] in _PROTECTED_INFLIGHT_STATES
+                ):
                     effects.append(current_reconciliation)
                     continue
                 effect = self.store.create_version(
@@ -1761,12 +1850,51 @@ class CashFlowEffectService:
         )
         return {"action": action, "rows": rows}
 
-    def _futu_cash_posting(self, source: Dict[str, Any], posting: Optional[Dict[str, str]]) -> dict:
-        if not posting or not str(posting.get("reference") or "").strip() or not posting.get("posted_at"):
+    def _sqlite_futu_posting_owner(
+        self,
+        *,
+        account: str,
+        reference: str,
+    ) -> Optional[str]:
+        if getattr(self.storage, "backend_name", None) != "sqlite":
+            return None
+        conn_mgr = getattr(self.storage, "connection_manager", None)
+        if conn_mgr is None:
+            return None
+        with conn_mgr.read_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT effect_id FROM effect_apply_receipts
+                WHERE futu_posting_account = ? AND futu_posting_reference = ?
+                """,
+                (account, reference),
+            ).fetchone()
+        return str(row["effect_id"]) if row is not None else None
+
+    @staticmethod
+    def _normalize_futu_posting_input(
+        posting: Optional[Dict[str, str]],
+    ) -> tuple[str, datetime]:
+        if (
+            not isinstance(posting, dict)
+            or not str(posting.get("reference") or "").strip()
+            or not str(posting.get("posted_at") or "").strip()
+        ):
             raise ValueError("Futu cash flow requires its broker posting reference and timestamp")
-        posted = datetime.fromisoformat(posting["posted_at"])
+        raw_posted_at = str(posting["posted_at"]).strip()
+        posted = datetime.fromisoformat(raw_posted_at)
         if posted.tzinfo is None:
             raise ValueError("Futu cash posting timestamp requires a timezone")
+        return str(posting["reference"]).strip(), posted
+
+    def _futu_cash_posting(
+        self,
+        source: Dict[str, Any],
+        posting: Optional[Dict[str, str]],
+        *,
+        effect_id: Optional[str] = None,
+    ) -> dict:
+        reference, posted = self._normalize_futu_posting_input(posting)
         sync = FutuSyncEvidenceStore().cash_write(source["account"])
         if (
             not sync or sync.get("status") != "verified"
@@ -1774,17 +1902,109 @@ class CashFlowEffectService:
             or datetime.fromisoformat(sync["cash_read_started_at"]) <= posted
         ):
             raise ValueError("Futu cash flow requires a verified cash sync after the broker posting")
-        reference = posting["reference"].strip()
-        for effect in self.store.list_effects(account=source["account"], latest_only=False, states={"record_only", "applied"}):
+        for effect in self.store.list_effects(
+            latest_only=False,
+            states=set(_FUTU_POSTING_CLAIMED_STATES),
+        ):
             prior = (effect.get("confirmation") or {}).get("futu_posting") or {}
-            if prior.get("reference") == reference and prior.get("record_id") != source["record_id"]:
-                raise ValueError("Futu posting is already assigned to another cash flow")
+            prior_account = str(prior.get("account") or effect.get("account") or "")
+            if prior_account != source["account"] or prior.get("reference") != reference:
+                continue
+            if prior.get("record_id") != source["record_id"]:
+                raise CashFlowEffectConflictError(
+                    "Futu posting is already assigned to another cash flow",
+                    code="FUTU_POSTING_ALREADY_CLAIMED",
+                    status_code=409,
+                    details={
+                        "account": source["account"],
+                        "reference": reference,
+                        "claimed_by_effect_id": effect.get("effect_id"),
+                        "claimed_by_record_id": prior.get("record_id"),
+                        "claimed_state": effect.get("state"),
+                    },
+                )
+            if (
+                effect_id is not None
+                and str(effect.get("effect_id") or "") != str(effect_id)
+                and (
+                    str(prior.get("signed_amount") or "") != str(source.get("signed_amount") or "")
+                    or str(prior.get("currency") or "").upper() != str(source.get("currency") or "").upper()
+                )
+            ):
+                raise CashFlowEffectConflictError(
+                    "Futu posting is already claimed by another effect version of this cash flow",
+                    code="FUTU_POSTING_ALREADY_CLAIMED",
+                    status_code=409,
+                    details={
+                        "account": source["account"],
+                        "reference": reference,
+                        "claimed_by_effect_id": effect.get("effect_id"),
+                        "claimed_by_record_id": prior.get("record_id"),
+                        "claimed_state": effect.get("state"),
+                    },
+                )
+        sqlite_owner = self._sqlite_futu_posting_owner(
+            account=source["account"],
+            reference=reference,
+        )
+        if sqlite_owner is not None and (
+            effect_id is None or str(sqlite_owner) != str(effect_id)
+        ):
+            raise CashFlowEffectConflictError(
+                "Futu posting is already claimed by another effect in SQLite receipts",
+                code="FUTU_POSTING_ALREADY_CLAIMED",
+                status_code=409,
+                details={
+                    "account": source["account"],
+                    "reference": reference,
+                    "claimed_by_effect_id": sqlite_owner,
+                },
+            )
         return {
             "reference": reference, "posted_at": posted.isoformat(),
             "account": source["account"], "record_id": source["record_id"],
             "currency": source["currency"], "signed_amount": source["signed_amount"],
             "snapshot_id": sync["snapshot_id"], "cash_read_started_at": sync["cash_read_started_at"],
         }
+
+    def _sqlite_account_holding_brokers(self, account_id: str) -> list[str]:
+        if getattr(self.storage, "backend_name", None) != "sqlite":
+            return []
+        conn_mgr = getattr(self.storage, "connection_manager", None)
+        if conn_mgr is None:
+            return []
+        with conn_mgr.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT broker FROM holdings WHERE account = ?",
+                (account_id,),
+            ).fetchall()
+        return [str(r["broker"]) for r in rows if r["broker"] and str(r["broker"]).strip()]
+
+    def _build_sqlite_preconditions(
+        self,
+        target_rows: list[Dict[str, Any]],
+    ) -> list[Dict[str, Any]]:
+        preconditions: list[Dict[str, Any]] = []
+        for row in target_rows:
+            ident = row["identity"]
+            live = self.storage.holdings.find_holding_decimal_row(
+                account=str(ident["account"]),
+                broker=str(ident["broker"]),
+                asset_id=str(ident["asset_id"]),
+            )
+            if live is not None:
+                preconditions.append({
+                    "exists": True,
+                    "record_id": str(live["record_id"]),
+                    "row_version": int(live["row_version"]),
+                })
+            else:
+                preconditions.append({
+                    "exists": False,
+                    "record_id": None,
+                    "row_version": None,
+                })
+        return preconditions
 
     def _build_preview(
         self,
@@ -1793,33 +2013,189 @@ class CashFlowEffectService:
         external_action: Optional[str] = None,
         historical_apply: bool = False,
         futu_posting: Optional[Dict[str, str]] = None,
+        require_explicit_manual_action: bool = False,
     ) -> Dict[str, Any]:
         if effect["state"] == "scheduled":
             raise ValueError("scheduled effect cannot be previewed")
+        if effect["state"] in _PROTECTED_INFLIGHT_STATES:
+            raise CashFlowEffectConflictError(
+                f"effect cannot be previewed from state={effect['state']}",
+                code="EFFECT_APPLYING_IN_PROGRESS",
+                status_code=409,
+                details={"effect_id": effect["effect_id"], "state": effect["state"]},
+            )
         if effect["state"] not in {"pending", "blocked", "previewed", "stale"}:
             raise ValueError(f"effect cannot be previewed from state={effect['state']}")
         source = self._verified_effect_source(effect)
+        is_sqlite = getattr(self.storage, "backend_name", None) == "sqlite"
+        if is_sqlite and effect["effect_kind"] != "cash_flow":
+            if effect["effect_kind"] == "broker_cash_reconciliation":
+                raise CashFlowEffectConflictError(
+                    "SQLite backend forbids balance-mutating broker_cash_reconciliation; "
+                    "use FutuBalanceSyncService",
+                    code="UNSUPPORTED_NON_CASH_FLOW_BALANCE_MUTATION",
+                    status_code=409,
+                    details={
+                        "effect_id": effect["effect_id"],
+                        "effect_kind": effect["effect_kind"],
+                    },
+                )
+            if effect["effect_kind"] == "cash_holding_external_change":
+                src_broker_id = normalize_broker_identity(source.get("broker"))
+                if src_broker_id.scope == "futu" or external_action != "accept_current":
+                    raise CashFlowEffectConflictError(
+                        "SQLite backend only allows zero-write external_action='accept_current' "
+                        "for cash_holding_external_change; use ManualHoldingService for balance edits",
+                        code="UNSUPPORTED_NON_CASH_FLOW_BALANCE_MUTATION",
+                        status_code=409,
+                        details={
+                            "effect_id": effect["effect_id"],
+                            "effect_kind": effect["effect_kind"],
+                            "external_action": external_action,
+                        },
+                    )
         futu_sync = FutuSyncEvidenceStore()
-        managed_futu = (
-            source.get("broker") == FUTU_BROKER
-            and bool(futu_sync.manages_cash(source["account"]))
-        )
         futu_proof = None
-        if managed_futu:
-            if effect["effect_kind"] != "cash_flow":
-                raise ValueError("refresh the Futu account to reconcile its cash")
-            futu_proof = (
-                {"deleted": True, "record_id": source["record_id"], "account": source["account"]}
-                if source.get("deleted")
-                else self._futu_cash_posting(source, futu_posting)
-            )
+        is_compound_cross_broker = False
         if effect["effect_kind"] == "cash_flow":
-            operations = self._cash_flow_operations(effect)
-            operations = [
-                (operation, delta) for operation, delta in operations
-                if not (operation.get("broker") == FUTU_BROKER and futu_sync.manages_cash(operation["account"]))
-            ]
+            if external_action is not None and external_action not in {
+                "apply_delta",
+                "already_reflected",
+            }:
+                raise ValueError(
+                    f"invalid external_action={external_action!r}; "
+                    "expected 'apply_delta' or 'already_reflected'"
+                )
+            all_operations = self._cash_flow_operations(effect)
+            futu_ops: list[tuple[Dict[str, Any], Decimal]] = []
+            manual_ops: list[tuple[Dict[str, Any], Decimal]] = []
+            for operation, delta in all_operations:
+                broker_identity = normalize_broker_identity(operation.get("broker"))
+                op_account = str(operation.get("account") or "")
+                op_manages_cash = bool(futu_sync.manages_cash(op_account))
+                if broker_identity.scope == "unknown":
+                    raise BrokerPolicyError(
+                        f"cash-flow leg uses invalid or unknown broker identity: {operation.get('broker')!r}",
+                        code="INVALID_BROKER_IDENTITY",
+                        status_code=422,
+                        details={
+                            "effect_id": effect["effect_id"],
+                            "account": op_account,
+                            "broker": operation.get("broker"),
+                        },
+                    )
+                if broker_identity.scope == "futu":
+                    if op_manages_cash:
+                        if broker_identity.trimmed != FUTU_BROKER:
+                            raise BrokerPolicyError(
+                                f"managed Futu cash-flow leg must use canonical broker {FUTU_BROKER!r}, "
+                                f"got {broker_identity.trimmed!r}",
+                                code="NON_CANONICAL_FUTU_BROKER",
+                                status_code=422,
+                                details={
+                                    "effect_id": effect["effect_id"],
+                                    "account": op_account,
+                                    "broker": broker_identity.trimmed,
+                                    "expected_broker": FUTU_BROKER,
+                                },
+                            )
+                        futu_ops.append((operation, delta))
+                    else:
+                        if broker_identity.trimmed != FUTU_BROKER or is_sqlite:
+                            raise BrokerPolicyError(
+                                f"unmanaged account {op_account!r} cannot execute cash-flow leg "
+                                f"with Futu broker/alias {broker_identity.trimmed!r}",
+                                code="AMBIGUOUS_FUTU_BROKER_ALIAS",
+                                status_code=409,
+                                details={
+                                    "effect_id": effect["effect_id"],
+                                    "account": op_account,
+                                    "broker": broker_identity.trimmed,
+                                },
+                            )
+                        manual_ops.append((operation, delta))
+                else:
+                    if is_sqlite:
+                        existing_holding_brokers = self._sqlite_account_holding_brokers(op_account)
+                        broker_conflicts = find_account_broker_conflicts(
+                            broker_identity,
+                            existing_holding_brokers,
+                        )
+                        if broker_conflicts:
+                            raise BrokerPolicyError(
+                                f"cash-flow leg broker {broker_identity.trimmed!r} conflicts with existing "
+                                f"holding broker(s) in account {op_account!r}: "
+                                + ", ".join(item["existing_broker"] for item in broker_conflicts),
+                                code="AMBIGUOUS_BROKER_NAME",
+                                status_code=409,
+                                details={
+                                    "effect_id": effect["effect_id"],
+                                    "account": op_account,
+                                    "broker": broker_identity.trimmed,
+                                    "conflicts": broker_conflicts,
+                                },
+                            )
+                    manual_ops.append((operation, delta))
+            if len(futu_ops) > 1:
+                raise CashFlowEffectConflictError(
+                    "cash-flow correction spans multiple managed Futu legs and requires manual intervention",
+                    code="EFFECT_MANUAL_INTERVENTION_REQUIRED",
+                    status_code=409,
+                    details={"effect_id": effect["effect_id"], "futu_leg_count": len(futu_ops)},
+                )
+            if futu_ops:
+                futu_op_source, futu_delta = futu_ops[0]
+                posting_source = {
+                    **futu_op_source,
+                    "record_id": source["record_id"],
+                    "signed_amount": self._money(futu_delta),
+                }
+                if source.get("deleted"):
+                    if futu_posting is not None:
+                        raise ValueError("deleted Futu cash-flow effect does not accept futu_posting")
+                    futu_proof = {
+                        "deleted": True,
+                        "record_id": source["record_id"],
+                        "account": futu_op_source["account"],
+                    }
+                else:
+                    futu_proof = self._futu_cash_posting(
+                        posting_source,
+                        futu_posting,
+                        effect_id=effect["effect_id"],
+                    )
+            elif futu_posting is not None:
+                raise ValueError("non-Futu cash-flow effect does not accept futu_posting")
+            if futu_ops and manual_ops:
+                is_compound_cross_broker = True
+                if external_action not in {"apply_delta", "already_reflected"}:
+                    raise ValueError(
+                        "cross-broker Futu/manual correction requires explicit "
+                        "external_action='apply_delta' or 'already_reflected' alongside futu_posting"
+                    )
+            if futu_ops and not manual_ops and external_action is not None:
+                raise ValueError(
+                    "pure managed Futu cash-flow effect does not accept external_action; "
+                    "provide futu_posting only"
+                )
+            operations = manual_ops
         else:
+            if futu_posting is not None:
+                raise ValueError(f"{effect['effect_kind']} effect does not accept futu_posting")
+            src_broker_identity = normalize_broker_identity(source.get("broker"))
+            managed_futu = (
+                src_broker_identity.scope == "futu"
+                and bool(futu_sync.manages_cash(source["account"]))
+            )
+            if managed_futu:
+                raise ValueError("refresh the Futu account to reconcile its cash")
+            if src_broker_identity.scope == "futu" and src_broker_identity.trimmed != FUTU_BROKER:
+                raise BrokerPolicyError(
+                    f"non-canonical Futu broker alias cannot be executed manually: {src_broker_identity.trimmed!r}",
+                    code="AMBIGUOUS_FUTU_BROKER_ALIAS",
+                    status_code=409,
+                    details={"effect_id": effect["effect_id"], "broker": src_broker_identity.trimmed},
+                )
             operations = [(source, None)]
         if futu_proof and not operations:
             payload = {
@@ -1843,14 +2219,19 @@ class CashFlowEffectService:
                 "source_hash": effect["source_hash"],
                 "mode": "record_only",
                 "targets": [],
+                **({"external_action": external_action} if external_action is not None else {}),
+                **({"futu_posting": futu_proof} if futu_proof else {}),
             }
             return {
                 "effect_id": effect["effect_id"],
                 "mode": "record_only",
+                **({"external_action": external_action} if external_action is not None else {}),
                 "before": None,
                 "targets": [],
                 "target_source": "record_only",
                 "warnings": [],
+                **({"futu_posting": futu_proof} if futu_proof else {}),
+                **({"compound_cross_broker": True} if is_compound_cross_broker else {}),
                 "preview_hash": sha256_json(payload),
                 "hash_payload": payload,
             }
@@ -1878,6 +2259,11 @@ class CashFlowEffectService:
                 operation_source.get("broker") != FUTU_BROKER
                 for operation_source, _ in operations
             ) and external_action not in {"apply_delta", "already_reflected"}:
+                if require_explicit_manual_action:
+                    raise ValueError(
+                        "non-Futu cash-flow effect requires explicit "
+                        "external_action='apply_delta' or 'already_reflected'"
+                    )
                 detection = self._detect_reflection_action(
                     operations=operations,
                     holdings_snapshot=operation_holdings,
@@ -1924,6 +2310,18 @@ class CashFlowEffectService:
             else:
                 before = self._fresh_holding(operation_source)
             before_payload = self._holding_payload(before)
+            if (
+                is_sqlite
+                and hasattr(self.storage, "holdings")
+                and hasattr(self.storage.holdings, "find_holding_decimal_row")
+            ):
+                dec_row = self.storage.holdings.find_holding_decimal_row(
+                    account=operation_source["account"],
+                    broker=operation_source["broker"],
+                    asset_id=CASH_ASSETS[currency],
+                )
+                if dec_row is not None:
+                    before_payload["quantity"] = self._money(Decimal(str(dec_row["quantity"])))
             evidence: Optional[Dict[str, Any]] = None
 
             if effect["effect_kind"] == "broker_cash_reconciliation":
@@ -2021,6 +2419,12 @@ class CashFlowEffectService:
                     f"{self._source_identity(operation_source)}"
                 )
 
+            validated_target_dec = validate_holding_quantity(
+                self._decimal(target_amount),
+                is_cash_like=True,
+                field_name="quantity",
+            )
+            target_amount = self._money(validated_target_dec)
             target_holding = self._target_holding(
                 before=before,
                 source=operation_source,
@@ -2037,6 +2441,7 @@ class CashFlowEffectService:
                 ),
                 "before": before_payload,
                 "target": target_payload,
+                "target_quantity": target_amount,
                 "delta": self._money(delta or 0),
                 "target_source": row_target_source,
                 "futu_evidence": evidence,
@@ -2065,6 +2470,9 @@ class CashFlowEffectService:
             if len(evidence_rows) == 1
             else evidence_rows or None
         )
+        sqlite_preconditions: Optional[list[Dict[str, Any]]] = None
+        if is_sqlite and effect["effect_kind"] == "cash_flow":
+            sqlite_preconditions = self._build_sqlite_preconditions(target_rows)
         payload = {
             "hash_contract_version": HASH_CONTRACT_VERSION,
             "effect_id": effect["effect_id"],
@@ -2079,6 +2487,14 @@ class CashFlowEffectService:
             "target_source": target_source,
             "target_rows": target_rows,
             **({"futu_posting": futu_proof} if futu_proof else {}),
+            **(
+                {
+                    "storage_backend": "sqlite",
+                    "sqlite_preconditions": sqlite_preconditions,
+                }
+                if sqlite_preconditions is not None
+                else {}
+            ),
         }
         return {
             "effect_id": effect["effect_id"],
@@ -2093,6 +2509,15 @@ class CashFlowEffectService:
             "warnings": warnings,
             "futu_evidence": futu_evidence,
             **({"futu_posting": futu_proof} if futu_proof else {}),
+            **(
+                {
+                    "storage_backend": "sqlite",
+                    "sqlite_preconditions": sqlite_preconditions,
+                }
+                if sqlite_preconditions is not None
+                else {}
+            ),
+            **({"compound_cross_broker": True} if is_compound_cross_broker else {}),
             "preview_hash": sha256_json(payload),
             "hash_payload": payload,
         }
@@ -2104,11 +2529,23 @@ class CashFlowEffectService:
         external_action: Optional[str] = None,
         historical_apply: bool = False,
         futu_posting: Optional[Dict[str, str]] = None,
+        require_explicit_manual_action: bool = False,
     ) -> Dict[str, Any]:
         self._nav_history_cache.clear()
         effect = self.store.get_effect(effect_id)
         if not effect:
             raise KeyError(f"cash-flow effect not found: {effect_id}")
+        # Check state BEFORE syncing authoritative source so applying / compensation_pending
+        # effects fail fast with strictly zero write side effects.
+        if effect["state"] in _PROTECTED_INFLIGHT_STATES:
+            raise CashFlowEffectConflictError(
+                f"effect cannot be previewed from state={effect['state']}",
+                code="EFFECT_APPLYING_IN_PROGRESS",
+                status_code=409,
+                details={"effect_id": effect_id, "state": effect["state"]},
+            )
+        if effect["state"] not in {"pending", "blocked", "previewed", "stale"}:
+            raise ValueError(f"effect cannot be previewed from state={effect['state']}")
         latest = self.store.get_latest_for_record(
             effect["record_id"],
             effect_kind=effect["effect_kind"],
@@ -2127,6 +2564,7 @@ class CashFlowEffectService:
                 external_action=external_action,
                 historical_apply=historical_apply,
                 futu_posting=futu_posting,
+                require_explicit_manual_action=require_explicit_manual_action,
             )
         except Exception as exc:
             if effect["state"] in {"pending", "previewed", "stale", "blocked"}:
@@ -2160,6 +2598,66 @@ class CashFlowEffectService:
         )
         return preview
 
+    def _quiesce_data_dir(self):
+        conn_mgr = getattr(self.storage, "connection_manager", None)
+        if conn_mgr is not None and hasattr(conn_mgr, "quiesce_data_dir"):
+            return conn_mgr.quiesce_data_dir
+        quiesce_fn = getattr(self.store, "_quiesce_data_dir", None)
+        if callable(quiesce_fn):
+            return quiesce_fn()
+        return None
+
+    @classmethod
+    def _terminal_confirm_matches(
+        cls,
+        effect: Dict[str, Any],
+        *,
+        preview_hash: str,
+        external_action: Optional[str],
+        historical_apply: bool = False,
+        futu_posting: Optional[Dict[str, str]],
+        require_explicit_manual_action: bool = False,
+    ) -> bool:
+        stored_hash = str(effect.get("preview_hash") or "")
+        if not stored_hash or stored_hash != str(preview_hash or ""):
+            return False
+        conf = effect.get("confirmation") or {}
+        stored_exec_action = conf.get("external_action")
+        req_action = external_action if external_action is not None else None
+        if "requested_external_action" in conf:
+            stored_req_action = conf.get("requested_external_action")
+            if require_explicit_manual_action and stored_exec_action is not None and req_action is None:
+                return False
+            if req_action != stored_req_action:
+                return False
+        else:
+            if req_action != stored_exec_action:
+                warnings = effect.get("warnings") or ()
+                was_auto_detected = (
+                    not require_explicit_manual_action
+                    and req_action is None
+                    and stored_exec_action is not None
+                    and f"auto-detected external_action={stored_exec_action}" in warnings
+                )
+                if not was_auto_detected:
+                    return False
+        stored_historical = bool(conf.get("historical_apply", False))
+        if stored_historical != bool(historical_apply):
+            return False
+        stored_posting = conf.get("futu_posting")
+        if stored_posting and not stored_posting.get("deleted"):
+            try:
+                req_ref, req_posted = cls._normalize_futu_posting_input(futu_posting)
+            except ValueError:
+                return False
+            if req_ref != str(stored_posting.get("reference") or ""):
+                return False
+            if req_posted.isoformat() != str(stored_posting.get("posted_at") or ""):
+                return False
+        elif futu_posting is not None:
+            return False
+        return True
+
     def confirm(
         self,
         effect_id: str,
@@ -2170,19 +2668,21 @@ class CashFlowEffectService:
         historical_apply: bool = False,
         run_id: Optional[str] = None,
         futu_posting: Optional[Dict[str, str]] = None,
+        require_explicit_manual_action: bool = False,
     ) -> Dict[str, Any]:
         if not confirm:
             raise ValueError("cash-flow effect write requires confirm=True")
-        with process_lock("cash-flow-effects:scanner"):
+        q_dir = self._quiesce_data_dir()
+        with host_quiesce_shared(data_dir=q_dir), process_lock("cash-flow-effects:scanner", data_dir=q_dir):
             initial = self.store.get_effect(effect_id)
             if not initial:
                 raise KeyError(f"cash-flow effect not found: {effect_id}")
             locked_accounts = sorted(self._effect_accounts(initial))
             with ExitStack() as lock_stack:
                 for account in locked_accounts:
-                    lock_stack.enter_context(process_lock(account_lock_key(account)))
+                    lock_stack.enter_context(process_lock(account_lock_key(account), data_dir=q_dir))
                 lock_stack.enter_context(
-                    process_lock(f"cash-flow-effect:{effect_id}")
+                    process_lock(f"cash-flow-effect:{effect_id}", data_dir=q_dir)
                 )
                 return self._confirm_under_locks(
                     effect_id=effect_id,
@@ -2192,6 +2692,7 @@ class CashFlowEffectService:
                     run_id=run_id,
                     locked_accounts=set(locked_accounts),
                     futu_posting=futu_posting,
+                    require_explicit_manual_action=require_explicit_manual_action,
                 )
 
     def _confirm_under_locks(
@@ -2204,10 +2705,47 @@ class CashFlowEffectService:
         run_id: Optional[str],
         locked_accounts: set[str],
         futu_posting: Optional[Dict[str, str]] = None,
+        require_explicit_manual_action: bool = False,
     ) -> Dict[str, Any]:
         effect = self.store.get_effect(effect_id)
         if not effect:
             raise KeyError(f"cash-flow effect not found: {effect_id}")
+        # Check state FIRST before touching source or writing anything:
+        # 1. Terminal idempotent replay / mismatch rejection
+        if effect["state"] in {"applied", "record_only"}:
+            if self._terminal_confirm_matches(
+                effect,
+                preview_hash=preview_hash,
+                external_action=external_action,
+                historical_apply=historical_apply,
+                futu_posting=futu_posting,
+                require_explicit_manual_action=require_explicit_manual_action,
+            ):
+                return {
+                    "success": True,
+                    "effect": effect,
+                    "already_applied": True,
+                    "idempotent_replay": True,
+                }
+            raise CashFlowEffectConflictError(
+                f"effect {effect_id} is already finalized in state={effect['state']} "
+                "with different preview_hash or confirmation parameters",
+                code="EFFECT_ALREADY_FINALIZED",
+                status_code=409,
+                details={
+                    "effect_id": effect_id,
+                    "state": effect["state"],
+                    "stored_preview_hash": effect.get("preview_hash"),
+                },
+            )
+        # 2. Protected in-flight states fail closed with zero writes
+        if effect["state"] in _PROTECTED_INFLIGHT_STATES:
+            raise CashFlowEffectConflictError(
+                f"effect {effect_id} is in state={effect['state']}; recover before confirming",
+                code="EFFECT_APPLYING_IN_PROGRESS",
+                status_code=409,
+                details={"effect_id": effect_id, "state": effect["state"]},
+            )
         latest = self.store.get_latest_for_record(
             effect["record_id"],
             effect_kind=effect["effect_kind"],
@@ -2225,6 +2763,7 @@ class CashFlowEffectService:
             external_action=external_action,
             historical_apply=historical_apply,
             futu_posting=futu_posting,
+            require_explicit_manual_action=require_explicit_manual_action,
         )
         if recomputed["preview_hash"] != preview_hash:
             self.store.update_effect(
@@ -2253,9 +2792,14 @@ class CashFlowEffectService:
                 },
             )
             raise ValueError("preview hash is stale; review and confirm again")
+        if effect["state"] == "previewed" and str(effect.get("preview_hash") or "") != preview_hash:
+            raise ValueError("preview hash is stale; review and confirm again")
 
         verified_source = self._verified_effect_source(effect)
-        if effect["effect_kind"] == "cash_flow" and (recomputed["mode"] == "apply" or recomputed.get("futu_posting")):
+        if effect["effect_kind"] == "cash_flow" and (
+            recomputed["mode"] == "apply"
+            or (recomputed.get("futu_posting") and effect["mode"] == "apply")
+        ):
             account = effect["account"]
             self._nav_history_cache.pop(account, None)
             flow_date = date.fromisoformat(verified_source["flow_date"])
@@ -2263,10 +2807,26 @@ class CashFlowEffectService:
                 raise ValueError("preceding final NAV is required before cash-flow application")
 
         confirmation = self._operator_context(run_id)
+        confirmation["preview_hash"] = preview_hash
+        confirmation["external_action"] = recomputed.get("external_action")
+        confirmation["requested_external_action"] = external_action
+        confirmation["historical_apply"] = bool(historical_apply)
         account = effect["account"]
         if recomputed.get("futu_posting"):
             confirmation["futu_posting"] = recomputed["futu_posting"]
+        if recomputed.get("storage_backend") == "sqlite" and recomputed.get("sqlite_preconditions") is not None:
+            confirmation["storage_backend"] = "sqlite"
+            confirmation["sqlite_preconditions"] = list(recomputed["sqlite_preconditions"])
         if recomputed["mode"] == "record_only":
+            result = self.store.update_effect(
+                effect_id,
+                state="record_only",
+                fields={"confirmation_json": confirmation},
+                event_type="record_only_confirmed",
+                event_payload={"preview_hash": preview_hash},
+                expected_states={"previewed"},
+                expected_preview_hash=preview_hash,
+            )
             if effect["effect_kind"] == "cash_holding_external_change":
                 source = verified_source
                 current = self._fresh_holding(source)
@@ -2278,14 +2838,6 @@ class CashFlowEffectService:
                     confirmation_hash=self._holding_hash(current),
                     effect_id=effect_id,
                 )
-            result = self.store.update_effect(
-                effect_id,
-                state="record_only",
-                fields={"confirmation_json": confirmation},
-                event_type="record_only_confirmed",
-                event_payload={"preview_hash": preview_hash},
-                expected_states={"previewed"},
-            )
             self.store.enqueue_receipt(
                 receipt_key=f"effect:{effect_id}:record_only:{preview_hash}",
                 receipt_type="record_only",
@@ -2297,7 +2849,12 @@ class CashFlowEffectService:
                     "run_id": confirmation["run_id"],
                 },
             )
-            return {"success": True, "effect": result, "already_applied": False}
+            return {
+                "success": True,
+                "effect": result,
+                "already_applied": False,
+                "idempotent_replay": False,
+            }
 
         target_accounts = {
             str(target.get("account") or "")
@@ -2379,47 +2936,161 @@ class CashFlowEffectService:
                 "accounts": sorted(target_accounts),
             },
             expected_states={"previewed"},
+            expected_preview_hash=preview_hash,
         )
         already_applied = True
         readbacks: list[Optional[Holding]] = []
         confirmed_target_count = 0
+        is_sqlite_cash_flow = (
+            getattr(self.storage, "backend_name", None) == "sqlite"
+            and effect["effect_kind"] == "cash_flow"
+            and recomputed.get("sqlite_preconditions") is not None
+        )
         try:
-            for target, mutation_target, before in zip(
-                targets,
-                mutation_targets,
-                befores,
-                strict=True,
-            ):
-                if (
-                    before is None
-                    or not holding_owned_fields_match(before, mutation_target)
+            if is_sqlite_cash_flow:
+                already_applied = all(
+                    before is not None and holding_owned_fields_match(before, mutation_target)
+                    for before, mutation_target in zip(befores, mutation_targets, strict=True)
+                )
+                sqlite_targets = [
+                    {
+                        "account": target.account,
+                        "broker": target.broker,
+                        "asset_id": target.asset_id,
+                        "asset_name": target.asset_name,
+                        "asset_type": AssetType.CASH.value,
+                        "currency": target.currency,
+                        "quantity": str(
+                            target_row.get("target_quantity")
+                            or self._money(target.quantity)
+                        ),
+                    }
+                    for target, target_row in zip(targets, recomputed["target_rows"], strict=True)
+                ]
+                futu_proof = recomputed.get("futu_posting") or {}
+                futu_post_acc = (
+                    str(futu_proof["account"])
+                    if futu_proof and not futu_proof.get("deleted") and futu_proof.get("reference")
+                    else None
+                )
+                futu_post_ref = (
+                    str(futu_proof["reference"])
+                    if futu_proof and not futu_proof.get("deleted") and futu_proof.get("reference")
+                    else None
+                )
+                self.storage.holdings.apply_cash_effect_atomic(
+                    effect_id=effect_id,
+                    effect_version=int(effect["version"]),
+                    preview_hash=preview_hash,
+                    targets=sqlite_targets,
+                    preconditions=recomputed["sqlite_preconditions"],
+                    futu_posting_account=futu_post_acc,
+                    futu_posting_reference=futu_post_ref,
+                )
+                for target, mutation_target, target_row in zip(
+                    targets, mutation_targets, recomputed["target_rows"], strict=True
                 ):
-                    self.storage.replace_holding(mutation_target)
-                    already_applied = False
-                target_source = {
-                    "account": target.account,
-                    "broker": target.broker,
-                    "currency": target.currency,
-                }
-                readback = self._fresh_holding(target_source)
-                readbacks.append(readback)
-                if (
-                    readback is None
-                    or not holding_owned_fields_match(readback, mutation_target)
-                ):
-                    raise RuntimeError(
-                        "holding fresh readback does not match confirmed target: "
-                        f"{self._identity(target.asset_id, target.account, target.broker)}"
+                    target_source = {
+                        "account": target.account,
+                        "broker": target.broker,
+                        "currency": target.currency,
+                    }
+                    readback = self._fresh_holding(target_source)
+                    readbacks.append(readback)
+                    dec_readback = self.storage.holdings.find_holding_decimal_row(
+                        account=target.account,
+                        broker=target.broker,
+                        asset_id=target.asset_id,
                     )
-                confirmed_target_count += 1
+                    expected_dec = self._decimal(
+                        target_row.get("target_quantity") or self._money(target.quantity)
+                    )
+                    if (
+                        readback is None
+                        or dec_readback is None
+                        or Decimal(str(dec_readback["quantity"])) != expected_dec
+                        or not holding_owned_fields_match(readback, mutation_target)
+                    ):
+                        raise RuntimeError(
+                            "holding fresh readback does not match confirmed target: "
+                            f"{self._identity(target.asset_id, target.account, target.broker)}"
+                        )
+                    confirmed_target_count += 1
+            else:
+                for target, mutation_target, before in zip(
+                    targets,
+                    mutation_targets,
+                    befores,
+                    strict=True,
+                ):
+                    if (
+                        before is None
+                        or not holding_owned_fields_match(before, mutation_target)
+                    ):
+                        self.storage.replace_holding(mutation_target)
+                        already_applied = False
+                    target_source = {
+                        "account": target.account,
+                        "broker": target.broker,
+                        "currency": target.currency,
+                    }
+                    readback = self._fresh_holding(target_source)
+                    readbacks.append(readback)
+                    if (
+                        readback is None
+                        or not holding_owned_fields_match(readback, mutation_target)
+                    ):
+                        raise RuntimeError(
+                            "holding fresh readback does not match confirmed target: "
+                            f"{self._identity(target.asset_id, target.account, target.broker)}"
+                        )
+                    confirmed_target_count += 1
         except Exception as exc:
-            task = self.compensation.record(
-                operation_type="CASH_FLOW_EFFECT_TARGETS_INCOMPLETE",
-                account=account,
-                related_record_id=effect_id,
-                payload={"targets": compensation_targets},
-                error=exc,
-            )
+            if is_sqlite_cash_flow:
+                task = self.compensation.record(
+                    operation_type=_SQLITE_RECOVERY_CONFLICT_OP,
+                    account=account,
+                    related_record_id=effect_id,
+                    payload={
+                        "manual_resolution_required": True,
+                        "effect_id": effect_id,
+                        "effect_version": int(effect["version"]),
+                        "preview_hash": preview_hash,
+                        "reason": "sqlite_atomic_apply_failed",
+                        "preconditions": list(recomputed["sqlite_preconditions"]),
+                        "targets": [
+                            {
+                                "type": "SQLITE_RECOVERY_CONFLICT_MANUAL_REVIEW",
+                                "identity": item["identity"],
+                                "before": item["before"],
+                                "target": item["target"],
+                            }
+                            for item in compensation_targets
+                        ],
+                    },
+                    error=exc,
+                )
+            else:
+                backend_name = getattr(self.storage, "backend_name", None)
+                comp_payload: Dict[str, Any] = {
+                    "storage_backend": (
+                        "feishu"
+                        if backend_name in (None, "", "feishu")
+                        else str(backend_name)
+                    ),
+                    "handoff_source": "confirm_apply_failed",
+                    "effect_id": effect_id,
+                    "effect_version": int(effect["version"]),
+                    "preview_hash": preview_hash,
+                    "targets": compensation_targets,
+                }
+                task = self.compensation.record(
+                    operation_type="CASH_FLOW_EFFECT_TARGETS_INCOMPLETE",
+                    account=account,
+                    related_record_id=effect_id,
+                    payload=comp_payload,
+                    error=exc,
+                )
             failed = self.store.update_effect(
                 effect_id,
                 state="compensation_pending",
@@ -2542,9 +3213,985 @@ class CashFlowEffectService:
             "success": True,
             "effect": applied,
             "already_applied": already_applied,
+            "idempotent_replay": False,
             "readback": readback_payloads[0],
             "readbacks": readback_payloads,
         }
+
+    # ========== Path A: SQLite Deterministic Receipt Recovery (v7 §4.4.3(4)) ==========
+
+    @staticmethod
+    def _validate_sqlite_preconditions(
+        targets: list[Dict[str, Any]],
+        preconditions: Any,
+    ) -> list[Dict[str, Any]]:
+        if not isinstance(preconditions, list) or not preconditions or len(preconditions) != len(targets):
+            raise CashFlowEffectConflictError(
+                "effect lacks complete sqlite_preconditions matching targets; "
+                "use legacy audited resolution on the origin backend",
+                code="LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY",
+                status_code=409,
+            )
+        validated: list[Dict[str, Any]] = []
+        for idx, pre in enumerate(preconditions):
+            if not isinstance(pre, dict) or set(pre.keys()) != {"exists", "record_id", "row_version"}:
+                raise CashFlowEffectConflictError(
+                    f"sqlite_preconditions[{idx}] has invalid shape",
+                    code="LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY",
+                    status_code=409,
+                )
+            exists = pre["exists"]
+            if type(exists) is not bool:
+                raise CashFlowEffectConflictError(
+                    f"sqlite_preconditions[{idx}].exists must be bool",
+                    code="LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY",
+                    status_code=409,
+                )
+            if exists:
+                if (
+                    not isinstance(pre["record_id"], str)
+                    or not pre["record_id"].strip()
+                    or type(pre["row_version"]) is not int
+                    or pre["row_version"] < 1
+                ):
+                    raise CashFlowEffectConflictError(
+                        f"sqlite_preconditions[{idx}] exists=True requires record_id and row_version >= 1",
+                        code="LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY",
+                        status_code=409,
+                    )
+                validated.append({
+                    "exists": True,
+                    "record_id": pre["record_id"].strip(),
+                    "row_version": int(pre["row_version"]),
+                })
+            else:
+                if pre["record_id"] is not None or pre["row_version"] is not None:
+                    raise CashFlowEffectConflictError(
+                        f"sqlite_preconditions[{idx}] exists=False requires record_id=None and row_version=None",
+                        code="LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY",
+                        status_code=409,
+                    )
+                validated.append({
+                    "exists": False,
+                    "record_id": None,
+                    "row_version": None,
+                })
+        return validated
+
+    def recover(
+        self,
+        effect_id: str,
+        *,
+        dry_run: bool = True,
+        confirm: bool = False,
+    ) -> Dict[str, Any]:
+        """Deterministic SQLite recovery for an interrupted ``applying`` cash_flow effect.
+
+        Invariants (v7 §4.4.3(4), I02 & review memo):
+        - Only accepts SQLite backend + ``effect_kind == 'cash_flow'`` +
+          ``confirmation.storage_backend == 'sqlite'`` + complete ``sqlite_preconditions[]``
+          (supporting both ``exists: true`` updates and ``exists: false`` first-time inserts).
+        - Any non-``cash_flow`` or legacy Feishu ``applying`` record without SQLite protocol
+          metadata is refused with ``409 LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY``.
+        - ``dry_run=True`` (including ``dry_run=True, confirm=True``!) performs STRICTLY ZERO
+          writes across all three SQLite databases and ``compensation_tasks.jsonl``.
+        - Conflict handoff records a non-auto-replayable ``CASH_FLOW_EFFECT_SQLITE_RECOVERY_CONFLICT``
+          task so neither ``pm compensation retry``, ``pm cash-flow effects retry``, nor
+          ``pm cash-flow effects audit`` can auto-finalize an independently inserted same-amount
+          row or mutate remaining mixed targets without independent verification.
+        """
+        if not dry_run and not confirm:
+            raise ValueError("cash-flow effect recover write requires confirm=True")
+        if getattr(self.storage, "backend_name", None) != "sqlite" or not hasattr(self.storage, "holdings"):
+            raise CashFlowEffectConflictError(
+                "deterministic receipt recovery requires the SQLite primary storage backend; "
+                "for legacy Feishu applying effects use resolve-legacy-applying",
+                code="LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY",
+                status_code=409,
+                details={"effect_id": effect_id, "backend": getattr(self.storage, "backend_name", None)},
+            )
+
+        def _evaluate_and_maybe_apply() -> Dict[str, Any]:
+            effect = self.store.get_effect(effect_id)
+            if not effect:
+                raise KeyError(f"cash-flow effect not found: {effect_id}")
+            if effect["state"] != "applying":
+                raise CashFlowEffectConflictError(
+                    f"effect {effect_id} is in state={effect['state']}, expected 'applying'",
+                    code="EFFECT_NOT_APPLYING",
+                    status_code=409,
+                    details={"effect_id": effect_id, "state": effect["state"]},
+                )
+            if effect["effect_kind"] != "cash_flow":
+                raise CashFlowEffectConflictError(
+                    f"SQLite receipt recovery only supports effect_kind='cash_flow', got {effect['effect_kind']!r}",
+                    code="LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY",
+                    status_code=409,
+                    details={"effect_id": effect_id, "effect_kind": effect["effect_kind"]},
+                )
+            confirmation = dict(effect.get("confirmation") or {})
+            if confirmation.get("storage_backend") != "sqlite":
+                raise CashFlowEffectConflictError(
+                    "effect was not created under the SQLite receipt protocol; "
+                    "use resolve-legacy-applying on the legacy backend",
+                    code="LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY",
+                    status_code=409,
+                    details={"effect_id": effect_id, "storage_backend": confirmation.get("storage_backend")},
+                )
+            targets = list(effect.get("targets") or [])
+            if not targets:
+                raise CashFlowEffectConflictError(
+                    "applying effect lacks frozen targets",
+                    code="LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY",
+                    status_code=409,
+                )
+            preconditions = self._validate_sqlite_preconditions(
+                targets,
+                confirmation.get("sqlite_preconditions"),
+            )
+            existing_tasks = self._existing_compensation_tasks_for_effect(effect_id)
+            matched_conflict_task: Optional[Dict[str, Any]] = None
+            if effect.get("compensation_task_id") and not existing_tasks:
+                raise CashFlowEffectConflictError(
+                    f"applying effect {effect_id} references missing compensation_task_id="
+                    f"{effect.get('compensation_task_id')}",
+                    code="LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY",
+                    status_code=409,
+                    details={
+                        "effect_id": effect_id,
+                        "compensation_task_id": effect.get("compensation_task_id"),
+                    },
+                )
+            if existing_tasks:
+                matched_conflict_task = self._match_interrupted_sqlite_conflict_task(
+                    effect,
+                    targets,
+                    existing_tasks,
+                )
+                if matched_conflict_task is None or (
+                    effect.get("compensation_task_id")
+                    and str(effect.get("compensation_task_id")) != str(matched_conflict_task["task_id"])
+                ):
+                    raise CashFlowEffectConflictError(
+                        f"effect {effect_id} has ambiguous or incompatible compensation task(s); "
+                        "SQLite recovery refused",
+                        code="LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY",
+                        status_code=409,
+                        details={
+                            "effect_id": effect_id,
+                            "task_ids": [t.get("task_id") for t in existing_tasks],
+                        },
+                    )
+
+            receipt = self.storage.holdings.get_effect_apply_receipt(effect_id)
+            conflicts: list[Dict[str, Any]] = []
+            reason = ""
+            if receipt is not None:
+                if (
+                    int(receipt["effect_version"]) == int(effect["version"])
+                    and str(receipt["preview_hash"]) == str(effect.get("preview_hash") or "")
+                ):
+                    resolution = "finalize_applied"
+                    reason = "sqlite_receipt_verified"
+                else:
+                    resolution = "compensation_required"
+                    reason = "sqlite_receipt_mismatch"
+                    conflicts.append({
+                        "kind": "receipt_mismatch",
+                        "expected_version": int(effect["version"]),
+                        "receipt_version": int(receipt["effect_version"]),
+                        "expected_preview_hash": effect.get("preview_hash"),
+                        "receipt_preview_hash": receipt["preview_hash"],
+                    })
+            else:
+                for idx, (target, pre) in enumerate(zip(targets, preconditions, strict=True)):
+                    acc = str(target.get("account") or "")
+                    brk = str(target.get("broker") or "")
+                    aid = str(target.get("asset_id") or "")
+                    live = self.storage.holdings.find_holding_decimal_row(
+                        account=acc,
+                        broker=brk,
+                        asset_id=aid,
+                    )
+                    if pre["exists"]:
+                        if (
+                            live is None
+                            or str(live["record_id"]) != pre["record_id"]
+                            or int(live["row_version"]) != int(pre["row_version"])
+                        ):
+                            conflicts.append({
+                                "index": idx,
+                                "kind": "existing_row_drifted",
+                                "account": acc,
+                                "broker": brk,
+                                "asset_id": aid,
+                                "expected": pre,
+                                "live": (
+                                    {
+                                        "exists": True,
+                                        "record_id": live["record_id"],
+                                        "row_version": int(live["row_version"]),
+                                        "quantity": live["quantity"],
+                                    }
+                                    if live is not None
+                                    else {"exists": False, "record_id": None, "row_version": None}
+                                ),
+                            })
+                    else:
+                        if live is not None:
+                            conflicts.append({
+                                "index": idx,
+                                "kind": "concurrent_row_inserted_without_receipt",
+                                "account": acc,
+                                "broker": brk,
+                                "asset_id": aid,
+                                "expected": pre,
+                                "live": {
+                                    "exists": True,
+                                    "record_id": live["record_id"],
+                                    "row_version": int(live["row_version"]),
+                                    "quantity": live["quantity"],
+                                },
+                            })
+                    broker_conflicts = find_account_broker_conflicts(
+                        normalize_broker_identity(brk),
+                        self._sqlite_account_holding_brokers(acc),
+                    )
+                    if broker_conflicts:
+                        conflicts.append({
+                            "index": idx,
+                            "kind": "conflicting_broker_alias_exists",
+                            "account": acc,
+                            "broker": brk,
+                            "asset_id": aid,
+                            "expected": pre,
+                            "conflicts": broker_conflicts,
+                        })
+                if not conflicts:
+                    resolution = "reset_stale_repreview"
+                    reason = "no_receipt_and_preconditions_intact"
+                else:
+                    resolution = "compensation_required"
+                    reason = "no_receipt_and_preconditions_drifted"
+
+            if matched_conflict_task is not None:
+                if resolution == "finalize_applied":
+                    raise CashFlowEffectConflictError(
+                        f"effect {effect_id} has both an apply receipt and an existing conflict task "
+                        f"{matched_conflict_task['task_id']}; manual intervention required",
+                        code="LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY",
+                        status_code=409,
+                        details={
+                            "effect_id": effect_id,
+                            "task_id": matched_conflict_task["task_id"],
+                        },
+                    )
+                if resolution == "reset_stale_repreview":
+                    resolution = "compensation_required"
+                    reason = "interrupted_compensation_handoff"
+
+            # STRICT dry_run=True ZERO WRITE across all 3 branches (even if confirm=True!)
+            if dry_run:
+                return {
+                    "success": True,
+                    "dry_run": True,
+                    "applied": False,
+                    "effect_id": effect_id,
+                    "resolution": resolution,
+                    "reason": reason,
+                    "receipt": receipt,
+                    "preconditions": preconditions,
+                    "conflicts": conflicts,
+                    **(
+                        {
+                            "existing_task_id": matched_conflict_task["task_id"],
+                            "handoff_resume": True,
+                        }
+                        if matched_conflict_task is not None
+                        else {}
+                    ),
+                    "effect": effect,
+                }
+
+            # Real write (dry_run=False and confirm=True)
+            if resolution == "finalize_applied":
+                readback_payloads: list[Dict[str, Any]] = []
+                for target in targets:
+                    source_lookup = {
+                        "account": str(target["account"]),
+                        "broker": str(target["broker"]),
+                        "currency": str(target["currency"]),
+                    }
+                    readback = self._fresh_holding(source_lookup)
+                    if readback is None:
+                        raise RuntimeError(
+                            f"receipt verified for {effect_id} but target holding is missing: "
+                            f"{target['account']}/{target['broker']}/{target['asset_id']}"
+                        )
+                    self.store.confirm_fingerprint(
+                        holding_identity=self._identity(
+                            str(target["asset_id"]),
+                            str(target["account"]),
+                            str(target["broker"]),
+                        ),
+                        holding_record_id=readback.record_id,
+                        amount=self._money(readback.quantity),
+                        confirmation_hash=self._holding_hash(readback),
+                        effect_id=effect_id,
+                    )
+                    readback_payloads.append(self._holding_payload(readback))
+                updated = self.store.update_effect(
+                    effect_id,
+                    state="applied",
+                    fields={"last_error": None},
+                    event_type="recovered_applied",
+                    event_payload={
+                        "resolution": resolution,
+                        "receipt_applied_at_utc": receipt["applied_at_utc"],
+                        "preview_hash": effect.get("preview_hash"),
+                    },
+                    expected_states={"applying"},
+                    allow_applying_transition=True,
+                )
+                return {
+                    "success": True,
+                    "dry_run": False,
+                    "applied": True,
+                    "effect_id": effect_id,
+                    "resolution": resolution,
+                    "reason": reason,
+                    "receipt": receipt,
+                    "readbacks": readback_payloads,
+                    "effect": updated,
+                }
+
+            if resolution == "reset_stale_repreview":
+                cleaned_confirmation = dict(confirmation)
+                released_posting = cleaned_confirmation.pop("futu_posting", None)
+                updated = self.store.update_effect(
+                    effect_id,
+                    state="stale",
+                    fields={
+                        "confirmation_json": cleaned_confirmation,
+                        "last_error": None,
+                    },
+                    event_type="recovered_reset_stale",
+                    event_payload={
+                        "resolution": resolution,
+                        "futu_posting_released": bool(released_posting),
+                        "released_reference": (
+                            released_posting.get("reference")
+                            if isinstance(released_posting, dict)
+                            else None
+                        ),
+                    },
+                    expected_states={"applying"},
+                    allow_applying_transition=True,
+                )
+                return {
+                    "success": True,
+                    "dry_run": False,
+                    "applied": True,
+                    "effect_id": effect_id,
+                    "resolution": resolution,
+                    "reason": reason,
+                    "futu_posting_released": bool(released_posting),
+                    "effect": updated,
+                }
+
+            # resolution == "compensation_required"
+            # Record a NON-auto-replayable conflict task so neither compensation retry
+            # nor effect retry/audit can auto-finalize an unverified same-amount row
+            # or mutate remaining mixed targets. Reuse the unique matching task if a
+            # prior handoff crashed after JSONL append and before update_effect.
+            if matched_conflict_task is not None:
+                conflict_task_id = str(matched_conflict_task["task_id"])
+                handoff_resumed = True
+            else:
+                conflict_task = self.compensation.record(
+                    operation_type=_SQLITE_RECOVERY_CONFLICT_OP,
+                    account=str(effect["account"]),
+                    related_record_id=effect_id,
+                    payload={
+                        "manual_resolution_required": True,
+                        "effect_id": effect_id,
+                        "effect_version": int(effect["version"]),
+                        "preview_hash": effect.get("preview_hash"),
+                        "reason": reason,
+                        "preconditions": preconditions,
+                        "conflicts": conflicts,
+                        "targets": [
+                            {
+                                "type": "SQLITE_RECOVERY_CONFLICT_MANUAL_REVIEW",
+                                "identity": self._identity_payload(
+                                    str(target.get("asset_id") or ""),
+                                    str(target.get("account") or ""),
+                                    str(target.get("broker") or ""),
+                                ),
+                                "target": dict(target),
+                                "precondition": pre,
+                            }
+                            for target, pre in zip(targets, preconditions, strict=True)
+                        ],
+                    },
+                    error=RuntimeError(f"SQLite recovery conflict ({reason}): {len(conflicts)} conflict(s)"),
+                )
+                conflict_task_id = conflict_task.task_id
+                handoff_resumed = False
+            updated = self.store.update_effect(
+                effect_id,
+                state="compensation_pending",
+                fields={
+                    "compensation_task_id": conflict_task_id,
+                    "last_error": f"SQLite recovery conflict ({reason}); manual review required",
+                },
+                event_type="recovered_compensation_required",
+                event_payload={
+                    "resolution": resolution,
+                    "reason": reason,
+                    "task_id": conflict_task_id,
+                    "handoff_resumed": handoff_resumed,
+                    "conflicts": conflicts,
+                },
+                expected_states={"applying"},
+                allow_applying_transition=True,
+            )
+            return {
+                "success": True,
+                "dry_run": False,
+                "applied": True,
+                "effect_id": effect_id,
+                "resolution": resolution,
+                "reason": reason,
+                "task_id": conflict_task_id,
+                "handoff_resumed": handoff_resumed,
+                "conflicts": conflicts,
+                "effect": updated,
+            }
+
+        if dry_run:
+            return _evaluate_and_maybe_apply()
+
+        q_dir = self._quiesce_data_dir()
+        with host_quiesce_shared(data_dir=q_dir), process_lock("cash-flow-effects:scanner", data_dir=q_dir):
+            initial = self.store.get_effect(effect_id)
+            if not initial:
+                raise KeyError(f"cash-flow effect not found: {effect_id}")
+            locked_accounts = sorted(self._effect_accounts(initial))
+            with ExitStack() as lock_stack:
+                for account in locked_accounts:
+                    lock_stack.enter_context(process_lock(account_lock_key(account), data_dir=q_dir))
+                lock_stack.enter_context(
+                    process_lock(f"cash-flow-effect:{effect_id}", data_dir=q_dir)
+                )
+                return _evaluate_and_maybe_apply()
+
+    # ========== Path B: Legacy Feishu Per-Target Audited Resolution (v7 §4.4.3(4), I01) ==========
+
+    def _observe_legacy_applying_targets(
+        self,
+        effect: Dict[str, Any],
+    ) -> tuple[list[Dict[str, Any]], str, list[str], list[Dict[str, Any]]]:
+        targets = list(effect.get("targets") or [])
+        if not targets:
+            raise ValueError(f"applying effect {effect['effect_id']} has no frozen targets")
+        raw_before = effect.get("before")
+        if isinstance(raw_before, list):
+            before_list = list(raw_before)
+        elif isinstance(raw_before, dict):
+            before_list = [raw_before]
+        else:
+            before_list = []
+        before_by_identity: dict[tuple[str, str, str], Dict[str, Any]] = {}
+        for item in before_list:
+            if isinstance(item, dict):
+                key = (
+                    str(item.get("account") or ""),
+                    str(item.get("broker") or ""),
+                    str(item.get("asset_id") or ""),
+                )
+                before_by_identity[key] = item
+
+        observed_targets: list[Dict[str, Any]] = []
+        live_bindings: list[Dict[str, Any]] = []
+        for idx, target in enumerate(targets):
+            acc = str(target.get("account") or "")
+            brk = str(target.get("broker") or "")
+            aid = str(target.get("asset_id") or "")
+            ccy = str(target.get("currency") or "")
+            before_item = before_by_identity.get((acc, brk, aid))
+            if before_item is None and idx < len(before_list) and isinstance(before_list[idx], dict):
+                before_item = before_list[idx]
+            before_bal = (
+                self._money(before_item.get("quantity", 0))
+                if isinstance(before_item, dict) and before_item.get("quantity") is not None
+                else None
+            )
+            target_bal = self._money(target.get("quantity", 0))
+            live_holding = self._fresh_holding({
+                "account": acc,
+                "broker": brk,
+                "currency": ccy,
+            })
+            live_bal = self._money(live_holding.quantity if live_holding is not None else 0)
+            matches_before = (before_bal is not None) and (live_bal == before_bal)
+            matches_target = live_bal == target_bal
+            observed_targets.append({
+                "account": acc,
+                "broker": brk,
+                "asset_id": aid,
+                "currency": ccy,
+                "before_balance": before_bal,
+                "target_balance": target_bal,
+                "live_balance": live_bal,
+                "live_exists": live_holding is not None,
+                "live_record_id": live_holding.record_id if live_holding is not None else None,
+                "matches_before": matches_before,
+                "matches_target": matches_target,
+            })
+            live_bindings.append({
+                "target": target,
+                "before_item": before_item,
+                "live_holding": live_holding,
+                "matches_before": matches_before,
+                "matches_target": matches_target,
+            })
+
+        observed_targets.sort(key=lambda item: (item["account"], item["broker"], item["asset_id"]))
+        digest = sha256_json({
+            "contract": "pm.legacy_applying_observed_snapshot.v1",
+            "effect_id": effect["effect_id"],
+            "version": int(effect["version"]),
+            "targets": [
+                {
+                    "account": t["account"],
+                    "broker": t["broker"],
+                    "asset_id": t["asset_id"],
+                    "before_balance": t["before_balance"],
+                    "target_balance": t["target_balance"],
+                    "live_balance": t["live_balance"],
+                    "live_exists": t["live_exists"],
+                    "live_record_id": t["live_record_id"],
+                }
+                for t in observed_targets
+            ],
+        })
+        all_match_target = all(t["matches_target"] for t in observed_targets)
+        all_match_before = all(t["matches_before"] for t in observed_targets)
+        allowed_decisions = ["mark_compensation_pending"]
+        if all_match_target:
+            allowed_decisions.insert(0, "mark_applied")
+        if all_match_before:
+            allowed_decisions.insert(0, "mark_stale")
+        return observed_targets, digest, allowed_decisions, live_bindings
+
+    def resolve_legacy_applying(
+        self,
+        effect_id: str,
+        *,
+        decision: str,
+        reason: str,
+        observed_snapshot_digest: Optional[str] = None,
+        observed_balance: Any = None,
+        dry_run: bool = True,
+        confirm: bool = False,
+    ) -> Dict[str, Any]:
+        """Per-target audited resolution for legacy Feishu ``applying`` effects (v7 §4.4.3(4) Path B).
+
+        Rules:
+        - Default ``dry_run=True`` reads every target fresh, renders per-target
+          ``(before_balance, target_balance, live_balance)``, issues
+          ``observed_snapshot_digest``, and performs zero writes.
+        - Single-target ``observed_balance`` shorthand is converted internally to full
+          per-target verification (rejected on multi-target effects).
+        - ``confirm=True`` re-reads all targets under locks and fails closed with
+          ``409 STALE_OBSERVED_SNAPSHOT`` if ANY target drifted since preview.
+        - ``mark_applied`` is allowed ONLY when EVERY target equals ``target_balance``.
+        - ``mark_stale`` is allowed ONLY when EVERY target equals ``before_balance``.
+        - Partial writes (e.g., ``(120, 50) -> (100, 70)`` interrupted at ``(100, 50)``)
+          or third balances (e.g. ``115``) forbid ``mark_applied`` and ``mark_stale``;
+          only ``mark_compensation_pending`` is permitted (recording per-target state so
+          subsequent compensation skips already-achieved targets and writes only remaining ones).
+        """
+        valid_decisions = {"mark_applied", "mark_stale", "mark_compensation_pending"}
+        if decision not in valid_decisions:
+            raise ValueError(
+                f"invalid legacy applying decision: {decision!r}; expected one of {sorted(valid_decisions)}"
+            )
+        cleaned_reason = str(reason or "").strip()
+        if not cleaned_reason:
+            raise ValueError("resolve-legacy-applying requires a non-empty reason")
+        if not dry_run and not confirm:
+            raise ValueError("resolve-legacy-applying write requires confirm=True")
+        backend_name = getattr(self.storage, "backend_name", None)
+        if backend_name != "feishu" or (
+            hasattr(self.storage, "holdings")
+            and hasattr(self.storage.holdings, "get_effect_apply_receipt")
+        ):
+            raise CashFlowEffectConflictError(
+                "resolve-legacy-applying is restricted to legacy Feishu backend effects; "
+                "use recover for SQLite effects",
+                code="LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY",
+                status_code=409,
+                details={"effect_id": effect_id, "backend": backend_name},
+            )
+
+        def _run() -> Dict[str, Any]:
+            effect = self.store.get_effect(effect_id)
+            if not effect:
+                raise KeyError(f"cash-flow effect not found: {effect_id}")
+            if effect["state"] != "applying":
+                raise CashFlowEffectConflictError(
+                    f"effect {effect_id} is in state={effect['state']}, expected 'applying'",
+                    code="EFFECT_NOT_APPLYING",
+                    status_code=409,
+                    details={"effect_id": effect_id, "state": effect["state"]},
+                )
+            confirmation = dict(effect.get("confirmation") or {})
+            if (
+                self._is_sqlite_protocol_effect(effect)
+                or confirmation.get("storage_backend") not in (None, "", "feishu")
+            ):
+                raise CashFlowEffectConflictError(
+                    "resolve-legacy-applying refuses effects created under SQLite or non-Feishu protocol; "
+                    "use recover on the SQLite backend",
+                    code="LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY",
+                    status_code=409,
+                    details={
+                        "effect_id": effect_id,
+                        "storage_backend": confirmation.get("storage_backend"),
+                        "has_sqlite_preconditions": "sqlite_preconditions" in confirmation,
+                    },
+                )
+            if effect.get("compensation_task_id"):
+                raise CashFlowEffectConflictError(
+                    f"effect {effect_id} already has compensation_task_id={effect.get('compensation_task_id')}; "
+                    "resolve-legacy-applying only handles task-less legacy Feishu applying effects",
+                    code="LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY",
+                    status_code=409,
+                    details={
+                        "effect_id": effect_id,
+                        "compensation_task_id": effect.get("compensation_task_id"),
+                    },
+                )
+            existing_tasks = self._existing_compensation_tasks_for_effect(effect_id)
+            resumed_handoff_task: Optional[Dict[str, Any]] = None
+            if existing_tasks:
+                resumed_handoff_task = self._match_interrupted_legacy_handoff_task(
+                    effect,
+                    existing_tasks,
+                )
+                if resumed_handoff_task is None:
+                    raise CashFlowEffectConflictError(
+                        f"effect {effect_id} already has ambiguous or incompatible compensation task(s); "
+                        "resolve-legacy-applying refused",
+                        code="LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY",
+                        status_code=409,
+                        details={
+                            "effect_id": effect_id,
+                            "task_ids": [t.get("task_id") for t in existing_tasks],
+                        },
+                    )
+            observed_targets, live_digest, allowed_decisions, live_bindings = (
+                self._observe_legacy_applying_targets(effect)
+            )
+            if resumed_handoff_task is not None:
+                resumed_status = str(resumed_handoff_task.get("status") or "")
+                all_match_target = all(t["matches_target"] for t in observed_targets)
+                if resumed_status == "RESOLVED":
+                    allowed_decisions = (
+                        ["mark_applied", "mark_compensation_pending"]
+                        if all_match_target
+                        else ["mark_compensation_pending"]
+                    )
+                else:
+                    allowed_decisions = ["mark_compensation_pending"]
+            if observed_balance is not None:
+                if len(observed_targets) != 1:
+                    raise ValueError(
+                        "observed_balance shorthand is only valid for single-target effects; "
+                        "use observed_snapshot_digest for multi-target effects"
+                    )
+                expected_bal = self._money(observed_balance)
+                if observed_targets[0]["live_balance"] != expected_bal:
+                    raise CashFlowEffectConflictError(
+                        f"observed_balance={expected_bal} disagrees with live balance "
+                        f"{observed_targets[0]['live_balance']}",
+                        code="STALE_OBSERVED_SNAPSHOT",
+                        status_code=409,
+                        details={
+                            "expected_balance": expected_bal,
+                            "live_balance": observed_targets[0]["live_balance"],
+                            "observed_targets": observed_targets,
+                        },
+                    )
+            if observed_snapshot_digest is not None:
+                if str(observed_snapshot_digest).strip() != live_digest:
+                    raise CashFlowEffectConflictError(
+                        "observed_snapshot_digest is stale; one or more targets changed",
+                        code="STALE_OBSERVED_SNAPSHOT",
+                        status_code=409,
+                        details={
+                            "provided_digest": observed_snapshot_digest,
+                            "current_digest": live_digest,
+                            "observed_targets": observed_targets,
+                        },
+                    )
+
+            decision_valid = decision in allowed_decisions
+            if dry_run:
+                return {
+                    "success": True,
+                    "dry_run": True,
+                    "applied": False,
+                    "effect_id": effect_id,
+                    "decision": decision,
+                    "decision_valid": decision_valid,
+                    "allowed_decisions": allowed_decisions,
+                    "observed_snapshot_digest": live_digest,
+                    "observed_targets": observed_targets,
+                    "reason": cleaned_reason,
+                    "phase0_cleared": (decision == "mark_applied" and decision_valid),
+                    **(
+                        {
+                            "handoff_resume": True,
+                            "existing_task_id": resumed_handoff_task["task_id"],
+                            "existing_task_status": resumed_handoff_task.get("status"),
+                        }
+                        if resumed_handoff_task is not None
+                        else {}
+                    ),
+                }
+
+            if observed_snapshot_digest is None and observed_balance is None:
+                raise ValueError(
+                    "resolve-legacy-applying confirm requires observed_snapshot_digest "
+                    "(or observed_balance for single-target effects)"
+                )
+            if not decision_valid:
+                raise CashFlowEffectConflictError(
+                    f"decision={decision!r} is rejected by per-target evidence; "
+                    f"allowed={allowed_decisions}",
+                    code="LEGACY_DECISION_EVIDENCE_MISMATCH",
+                    status_code=409,
+                    details={
+                        "decision": decision,
+                        "allowed_decisions": allowed_decisions,
+                        "observed_targets": observed_targets,
+                    },
+                )
+
+            audit_payload = {
+                "decision": decision,
+                "reason": cleaned_reason,
+                "observed_snapshot_digest": live_digest,
+                "observed_targets": observed_targets,
+                "before": effect.get("before"),
+                "targets": effect.get("targets"),
+            }
+            if decision == "mark_applied":
+                if resumed_handoff_task is not None:
+                    for target_spec in list((resumed_handoff_task.get("payload") or {}).get("targets") or []):
+                        mutation_payload = target_spec.get("mutation")
+                        if not isinstance(mutation_payload, dict):
+                            raise RuntimeError("resolved compensation target is invalid")
+                        mutation = HoldingTarget.from_payload(mutation_payload)
+                        target_h = mutation.to_holding()
+                        live_check = self._fresh_holding({
+                            "account": target_h.account,
+                            "broker": target_h.broker,
+                            "currency": target_h.currency,
+                        })
+                        if live_check is None or not holding_owned_fields_match(live_check, mutation):
+                            raise CashFlowEffectConflictError(
+                                "resolved handoff task target disagrees with live holding",
+                                code="STALE_OBSERVED_SNAPSHOT",
+                                status_code=409,
+                                details={
+                                    "effect_id": effect_id,
+                                    "task_id": resumed_handoff_task["task_id"],
+                                },
+                            )
+                for binding in live_bindings:
+                    t = binding["target"]
+                    live_h = binding["live_holding"]
+                    self.store.confirm_fingerprint(
+                        holding_identity=self._identity(
+                            str(t["asset_id"]),
+                            str(t["account"]),
+                            str(t["broker"]),
+                        ),
+                        holding_record_id=live_h.record_id if live_h is not None else None,
+                        amount=self._money(live_h.quantity if live_h is not None else 0),
+                        confirmation_hash=self._holding_hash(live_h),
+                        effect_id=effect_id,
+                    )
+                apply_fields: Dict[str, Any] = {"last_error": None}
+                apply_event_payload = dict(audit_payload)
+                if resumed_handoff_task is not None:
+                    apply_fields["compensation_task_id"] = resumed_handoff_task["task_id"]
+                    apply_event_payload["task_id"] = resumed_handoff_task["task_id"]
+                    apply_event_payload["handoff_resumed"] = True
+                updated = self.store.update_effect(
+                    effect_id,
+                    state="applied",
+                    fields=apply_fields,
+                    event_type="legacy_applying_resolved",
+                    event_payload=apply_event_payload,
+                    expected_states={"applying"},
+                    allow_applying_transition=True,
+                )
+                return {
+                    "success": True,
+                    "dry_run": False,
+                    "applied": True,
+                    "effect_id": effect_id,
+                    "decision": decision,
+                    "observed_snapshot_digest": live_digest,
+                    "observed_targets": observed_targets,
+                    **(
+                        {
+                            "task_id": resumed_handoff_task["task_id"],
+                            "handoff_resumed": True,
+                        }
+                        if resumed_handoff_task is not None
+                        else {}
+                    ),
+                    "effect": updated,
+                }
+
+            if decision == "mark_stale":
+                conf = dict(effect.get("confirmation") or {})
+                conf.pop("futu_posting", None)
+                updated = self.store.update_effect(
+                    effect_id,
+                    state="stale",
+                    fields={
+                        "confirmation_json": conf,
+                        "last_error": None,
+                    },
+                    event_type="legacy_applying_resolved",
+                    event_payload=audit_payload,
+                    expected_states={"applying"},
+                    allow_applying_transition=True,
+                )
+                return {
+                    "success": True,
+                    "dry_run": False,
+                    "applied": True,
+                    "effect_id": effect_id,
+                    "decision": decision,
+                    "observed_snapshot_digest": live_digest,
+                    "observed_targets": observed_targets,
+                    "effect": updated,
+                }
+
+            # decision == "mark_compensation_pending"
+            # Build per-target compensation specs so already-reached targets skip writes
+            # (already_applied) and only remaining targets are written when retried.
+            comp_targets: list[Dict[str, Any]] = []
+            for binding in live_bindings:
+                target_dict = dict(binding["target"])
+                target_holding = Holding(**target_dict)
+                live_h = binding["live_holding"]
+                base_for_mutation = live_h
+                owned_fields = (
+                    {"quantity"}
+                    if base_for_mutation is not None
+                    else set(HOLDING_REQUIRED_VALUE_FIELDS) | {"asset_class", "industry"}
+                )
+                desired_holding = (
+                    canonical_holding(base_for_mutation).model_copy(
+                        update={"quantity": target_holding.quantity}
+                    )
+                    if base_for_mutation is not None
+                    else target_holding
+                )
+                mutation = HoldingTarget.from_holdings(
+                    base=base_for_mutation,
+                    target=desired_holding,
+                    owned_fields=owned_fields,
+                )
+                serialized_desired = CompensationService.serialize_holding(desired_holding)
+                comp_targets.append({
+                    "type": "CASH_TARGET_SET",
+                    "identity": self._identity_payload(
+                        desired_holding.asset_id,
+                        desired_holding.account,
+                        desired_holding.broker,
+                    ),
+                    "before": CompensationService.serialize_holding(live_h),
+                    "target": serialized_desired,
+                    "mutation": mutation.to_payload(),
+                    "legacy_observed_status": (
+                        "already_reached" if binding["matches_target"] else "pending_write"
+                    ),
+                })
+            if resumed_handoff_task is not None:
+                handoff_task_id = str(resumed_handoff_task["task_id"])
+                handoff_resumed = True
+            else:
+                task = self.compensation.record(
+                    operation_type="CASH_FLOW_EFFECT_TARGETS_INCOMPLETE",
+                    account=str(effect["account"]),
+                    related_record_id=effect_id,
+                    payload={
+                        "storage_backend": "feishu",
+                        "handoff_source": "resolve_legacy_applying",
+                        "effect_id": effect_id,
+                        "effect_version": int(effect["version"]),
+                        "targets": comp_targets,
+                        "legacy_audit": audit_payload,
+                    },
+                    error=RuntimeError(f"legacy applying resolved to compensation: {cleaned_reason}"),
+                )
+                handoff_task_id = task.task_id
+                handoff_resumed = False
+            updated = self.store.update_effect(
+                effect_id,
+                state="compensation_pending",
+                fields={
+                    "compensation_task_id": handoff_task_id,
+                    "last_error": f"legacy applying transferred to compensation: {cleaned_reason}",
+                },
+                event_type="legacy_applying_resolved",
+                event_payload={
+                    **audit_payload,
+                    "task_id": handoff_task_id,
+                    **({"handoff_resumed": True} if handoff_resumed else {}),
+                },
+                expected_states={"applying"},
+                allow_applying_transition=True,
+            )
+            return {
+                "success": True,
+                "dry_run": False,
+                "applied": True,
+                "effect_id": effect_id,
+                "decision": decision,
+                "task_id": handoff_task_id,
+                **({"handoff_resumed": True} if handoff_resumed else {}),
+                "observed_snapshot_digest": live_digest,
+                "observed_targets": observed_targets,
+                "effect": updated,
+            }
+
+        if dry_run:
+            return _run()
+
+        q_dir = self._quiesce_data_dir()
+        with host_quiesce_shared(data_dir=q_dir), process_lock("cash-flow-effects:scanner", data_dir=q_dir):
+            initial = self.store.get_effect(effect_id)
+            if not initial:
+                raise KeyError(f"cash-flow effect not found: {effect_id}")
+            locked_accounts = sorted(self._effect_accounts(initial))
+            with ExitStack() as lock_stack:
+                for account in locked_accounts:
+                    lock_stack.enter_context(process_lock(account_lock_key(account), data_dir=q_dir))
+                lock_stack.enter_context(
+                    process_lock(f"cash-flow-effect:{effect_id}", data_dir=q_dir)
+                )
+                return _run()
 
     def record_only(self, effect_id: str, *, confirm: bool) -> Dict[str, Any]:
         if not confirm:
@@ -2558,6 +4205,383 @@ class CashFlowEffectService:
             confirm=True,
         )
 
+    def _existing_compensation_tasks_for_effect(self, effect_id: str) -> list[Dict[str, Any]]:
+        if not self.compensation.queue_file.exists():
+            return []
+        return [
+            task
+            for task in self.compensation.list_tasks(include_resolved=True)
+            if str(task.get("related_record_id") or "") == effect_id
+        ]
+
+    def _normalized_target_signature(
+        self,
+        items: list[Dict[str, Any]],
+    ) -> Optional[list[tuple[str, str, str, str, str]]]:
+        if not isinstance(items, list) or not items:
+            return None
+        signature: list[tuple[str, str, str, str, str]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                return None
+            if "identity" in item and isinstance(item.get("target"), dict):
+                ident = item.get("identity") or {}
+                tgt = item["target"]
+                acc = str(ident.get("account") or tgt.get("account") or "")
+                brk = str(ident.get("broker") or tgt.get("broker") or "")
+                aid = str(ident.get("asset_id") or tgt.get("asset_id") or "")
+                ccy = str(tgt.get("currency") or "").upper()
+                raw_qty = tgt.get("quantity")
+            else:
+                acc = str(item.get("account") or "")
+                brk = str(item.get("broker") or "")
+                aid = str(item.get("asset_id") or "")
+                ccy = str(item.get("currency") or "").upper()
+                raw_qty = item.get("quantity")
+            if not acc or not brk or not aid or not ccy or raw_qty is None:
+                return None
+            try:
+                qty_str = self._money(raw_qty)
+            except Exception:
+                return None
+            signature.append((acc, brk, aid, ccy, qty_str))
+        signature.sort()
+        return signature
+
+    def _match_interrupted_sqlite_conflict_task(
+        self,
+        effect: Dict[str, Any],
+        targets: list[Dict[str, Any]],
+        existing_tasks: list[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        if len(existing_tasks) != 1:
+            return None
+        task = existing_tasks[0]
+        if task.get("operation_type") != _SQLITE_RECOVERY_CONFLICT_OP:
+            return None
+        if task.get("supported"):
+            return None
+        if str(task.get("account") or "") != str(effect["account"]):
+            return None
+        payload = task.get("payload")
+        if not isinstance(payload, dict) or payload.get("manual_resolution_required") is not True:
+            return None
+        if str(payload.get("effect_id") or "") != str(effect["effect_id"]):
+            return None
+        try:
+            task_version = int(payload.get("effect_version"))
+        except (TypeError, ValueError):
+            return None
+        if task_version != int(effect["version"]):
+            return None
+        if str(payload.get("preview_hash") or "") != str(effect.get("preview_hash") or ""):
+            return None
+        expected_sig = self._normalized_target_signature(targets)
+        task_sig = self._normalized_target_signature(list(payload.get("targets") or []))
+        if expected_sig is None or task_sig != expected_sig:
+            return None
+        return task
+
+    def _verify_legacy_confirm_task_befores(
+        self,
+        effect: Dict[str, Any],
+        task_targets: list[Dict[str, Any]],
+    ) -> bool:
+        effect_targets = list(effect.get("targets") or [])
+        if not effect_targets or len(task_targets) != len(effect_targets):
+            return False
+        raw_before = effect.get("before")
+        if isinstance(raw_before, list):
+            before_list = list(raw_before)
+        elif isinstance(raw_before, dict):
+            before_list = [raw_before]
+        else:
+            return False
+        if len(before_list) != len(effect_targets):
+            return False
+        before_by_identity: dict[tuple[str, str, str], Dict[str, Any]] = {}
+        for item in before_list:
+            if not isinstance(item, dict):
+                return False
+            acc = str(item.get("account") or "")
+            brk = str(item.get("broker") or "")
+            aid = str(item.get("asset_id") or "")
+            if acc and brk and aid:
+                before_by_identity[(acc, brk, aid)] = item
+
+        expected_before_by_key: dict[tuple[str, str, str], Dict[str, Any]] = {}
+        for idx, target in enumerate(effect_targets):
+            if not isinstance(target, dict):
+                return False
+            key = (
+                str(target.get("account") or ""),
+                str(target.get("broker") or ""),
+                str(target.get("asset_id") or ""),
+            )
+            if not all(key) or key in expected_before_by_key:
+                return False
+            before_item = before_by_identity.get(key)
+            if before_item is None:
+                candidate = before_list[idx]
+                cand_ident = (
+                    str(candidate.get("account") or ""),
+                    str(candidate.get("broker") or ""),
+                    str(candidate.get("asset_id") or ""),
+                )
+                if any(cand_ident) and cand_ident != key:
+                    return False
+                before_item = candidate
+            if before_item.get("quantity") is None:
+                return False
+            expected_before_by_key[key] = before_item
+
+        seen_keys: set[tuple[str, str, str]] = set()
+        for target_spec in task_targets:
+            if not isinstance(target_spec, dict):
+                return False
+            if compensation_target_has_sqlite_evidence(target_spec):
+                return False
+            if target_spec.get("type") != "CASH_TARGET_SET":
+                return False
+            ident = target_spec.get("identity")
+            if not isinstance(ident, dict):
+                return False
+            key = (
+                str(ident.get("account") or ""),
+                str(ident.get("broker") or ""),
+                str(ident.get("asset_id") or ""),
+            )
+            if key not in expected_before_by_key or key in seen_keys:
+                return False
+            seen_keys.add(key)
+            before_item = expected_before_by_key[key]
+            mutation_payload = target_spec.get("mutation")
+            if not isinstance(mutation_payload, dict):
+                return False
+            try:
+                mutation = HoldingTarget.from_payload(mutation_payload)
+                expected_qty = self._money(before_item.get("quantity"))
+            except Exception:
+                return False
+            if (
+                str(mutation.identity.account) != key[0]
+                or str(mutation.identity.broker) != key[1]
+                or str(mutation.identity.asset_id) != key[2]
+            ):
+                return False
+            if CompensationService.serialize_holding(mutation.to_holding()) != target_spec.get("target"):
+                return False
+            expected_rec_id = before_item.get("record_id")
+            if (expected_rec_id is not None or mutation.base_record_id is not None) and (
+                str(mutation.base_record_id or "") != str(expected_rec_id or "")
+            ):
+                return False
+            task_before = target_spec.get("before")
+            if task_before is None:
+                if expected_rec_id is not None or expected_qty != "0.00":
+                    return False
+            elif isinstance(task_before, dict):
+                if (
+                    str(task_before.get("account") or "") != key[0]
+                    or str(task_before.get("broker") or "") != key[1]
+                    or str(task_before.get("asset_id") or "") != key[2]
+                ):
+                    return False
+                try:
+                    task_before_qty = self._money(task_before.get("quantity"))
+                except Exception:
+                    return False
+                if task_before_qty != expected_qty:
+                    return False
+                if "record_id" in task_before and (
+                    str(task_before.get("record_id") or "") != str(expected_rec_id or "")
+                ):
+                    return False
+            else:
+                return False
+        return len(seen_keys) == len(expected_before_by_key)
+
+    def _match_interrupted_legacy_handoff_task(
+        self,
+        effect: Dict[str, Any],
+        existing_tasks: list[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        if len(existing_tasks) != 1:
+            return None
+        task = existing_tasks[0]
+        if (
+            self._is_manual_review_conflict_task(task)
+            or self._is_sqlite_protocol_compensation_task(task)
+            or self._is_unproven_legacy_first_insert_compensation_task(task)
+        ):
+            return None
+        if task.get("operation_type") != "CASH_FLOW_EFFECT_TARGETS_INCOMPLETE":
+            return None
+        if not task.get("supported"):
+            return None
+        if str(task.get("account") or "") != str(effect["account"]):
+            return None
+        payload = task.get("payload")
+        if not isinstance(payload, dict):
+            return None
+        handoff_source = payload.get("handoff_source")
+        if "handoff_source" in payload and handoff_source not in {
+            "resolve_legacy_applying",
+            "confirm_apply_failed",
+        }:
+            return None
+        if "effect_id" in payload and str(payload.get("effect_id") or "") != str(effect["effect_id"]):
+            return None
+        if "effect_version" in payload:
+            try:
+                if int(payload.get("effect_version")) != int(effect["version"]):
+                    return None
+            except (TypeError, ValueError):
+                return None
+        if "preview_hash" in payload and (
+            not str(effect.get("preview_hash") or "")
+            or str(payload.get("preview_hash") or "") != str(effect.get("preview_hash") or "")
+        ):
+            return None
+
+        effect_targets = list(effect.get("targets") or [])
+        expected_sig = self._normalized_target_signature(effect_targets)
+        task_targets = list(payload.get("targets") or [])
+        task_sig = self._normalized_target_signature(task_targets)
+        if expected_sig is None or task_sig != expected_sig:
+            return None
+        mutation_sig: list[tuple[str, str, str, str, str]] = []
+        for target_spec in task_targets:
+            if (
+                not isinstance(target_spec, dict)
+                or target_spec.get("type") != "CASH_TARGET_SET"
+                or compensation_target_has_sqlite_evidence(target_spec)
+            ):
+                return None
+            mutation_payload = target_spec.get("mutation")
+            if not isinstance(mutation_payload, dict):
+                return None
+            try:
+                holding = HoldingTarget.from_payload(mutation_payload).to_holding()
+                if CompensationService.serialize_holding(holding) != target_spec.get("target"):
+                    return None
+                mutation_sig.append((
+                    str(holding.account),
+                    str(holding.broker),
+                    str(holding.asset_id),
+                    str(holding.currency).upper(),
+                    self._money(holding.quantity),
+                ))
+            except Exception:
+                return None
+        mutation_sig.sort()
+        if mutation_sig != expected_sig:
+            return None
+
+        if handoff_source == "resolve_legacy_applying" or "legacy_audit" in payload:
+            if handoff_source not in (None, "resolve_legacy_applying"):
+                return None
+            legacy_audit = payload.get("legacy_audit")
+            if not isinstance(legacy_audit, dict):
+                return None
+            if legacy_audit.get("decision") != "mark_compensation_pending":
+                return None
+            audit_observed = legacy_audit.get("observed_targets")
+            if not isinstance(audit_observed, list) or not audit_observed:
+                return None
+            try:
+                expected_digest = sha256_json({
+                    "contract": "pm.legacy_applying_observed_snapshot.v1",
+                    "effect_id": effect["effect_id"],
+                    "version": int(effect["version"]),
+                    "targets": [
+                        {
+                            "account": t["account"],
+                            "broker": t["broker"],
+                            "asset_id": t["asset_id"],
+                            "before_balance": t["before_balance"],
+                            "target_balance": t["target_balance"],
+                            "live_balance": t["live_balance"],
+                            "live_exists": t["live_exists"],
+                            "live_record_id": t["live_record_id"],
+                        }
+                        for t in sorted(
+                            audit_observed,
+                            key=lambda item: (item["account"], item["broker"], item["asset_id"]),
+                        )
+                    ],
+                })
+            except (KeyError, TypeError):
+                return None
+            if str(legacy_audit.get("observed_snapshot_digest") or "") != expected_digest:
+                return None
+            if legacy_audit.get("before") != effect.get("before"):
+                return None
+            audit_sig = self._normalized_target_signature(list(legacy_audit.get("targets") or []))
+            if audit_sig != expected_sig:
+                return None
+            return task
+
+        # Legacy Feishu normal confirm-apply failure interrupted after compensation.record
+        # and before update_effect(state='compensation_pending').
+        if handoff_source == "confirm_apply_failed":
+            if (
+                "effect_id" not in payload
+                or "effect_version" not in payload
+                or "preview_hash" not in payload
+                or not str(effect.get("preview_hash") or "")
+            ):
+                return None
+        else:
+            if not set(payload.keys()).issubset(
+                {"targets", "effect_id", "effect_version", "preview_hash", "storage_backend"}
+            ):
+                return None
+        if not self._verify_legacy_confirm_task_befores(effect, task_targets):
+            return None
+        return task
+
+    @staticmethod
+    def _is_sqlite_protocol_effect(effect: Optional[Dict[str, Any]]) -> bool:
+        if not isinstance(effect, dict):
+            return False
+        conf = effect.get("confirmation")
+        if not isinstance(conf, dict):
+            return False
+        return (
+            conf.get("storage_backend") == "sqlite"
+            or "sqlite_preconditions" in conf
+        )
+
+    @staticmethod
+    def _is_manual_review_conflict_task(task: Optional[Dict[str, Any]]) -> bool:
+        if not isinstance(task, dict):
+            return False
+        if task.get("operation_type") == _SQLITE_RECOVERY_CONFLICT_OP:
+            return True
+        payload = task.get("payload")
+        return isinstance(payload, dict) and bool(payload.get("manual_resolution_required"))
+
+    @staticmethod
+    def _is_sqlite_protocol_compensation_task(task: Optional[Dict[str, Any]]) -> bool:
+        if not isinstance(task, dict):
+            return False
+        return cash_flow_compensation_has_sqlite_evidence(
+            task.get("payload"),
+            operation_type=task.get("operation_type"),
+        )
+
+    @staticmethod
+    def _is_unproven_legacy_first_insert_compensation_task(
+        task: Optional[Dict[str, Any]],
+    ) -> bool:
+        if not isinstance(task, dict):
+            return False
+        return cash_flow_compensation_lacks_backend_provenance(
+            task.get("payload"),
+            operation_type=task.get("operation_type"),
+        )
+
     def _finalize_compensation_if_resolved(
         self,
         effect: Dict[str, Any],
@@ -2566,6 +4590,16 @@ class CashFlowEffectService:
         if not task_id:
             raise RuntimeError("compensation_pending effect lacks task id")
         task = self.compensation.get_task(task_id)
+        if (
+            self._is_manual_review_conflict_task(task)
+            or self._is_sqlite_protocol_compensation_task(task)
+            or self._is_unproven_legacy_first_insert_compensation_task(task)
+            or self._is_sqlite_protocol_effect(effect)
+        ):
+            raise RuntimeError(
+                f"SQLite recovery conflict task {task_id} requires independent manual "
+                "verification and cannot be auto-finalized by audit/retry"
+            )
         if not task or task.get("status") != "RESOLVED":
             return effect
         targets = list((task.get("payload") or {}).get("targets") or [])
@@ -2617,6 +4651,42 @@ class CashFlowEffectService:
         if effect["state"] != "compensation_pending":
             raise ValueError("effect is not compensation_pending")
         task_id = effect.get("compensation_task_id")
+        existing_task = self.compensation.get_task(str(task_id)) if task_id else None
+        is_unproven_legacy = self._is_unproven_legacy_first_insert_compensation_task(existing_task)
+        if (
+            self._is_manual_review_conflict_task(existing_task)
+            or self._is_sqlite_protocol_compensation_task(existing_task)
+            or is_unproven_legacy
+            or self._is_sqlite_protocol_effect(effect)
+        ):
+            error_msg = (
+                f"unproven legacy first-insert compensation task {task_id} lacks backend provenance "
+                "and requires manual verification; automatic retry refused without mutating holdings"
+                if is_unproven_legacy
+                and not self._is_manual_review_conflict_task(existing_task)
+                and not self._is_sqlite_protocol_compensation_task(existing_task)
+                and not self._is_sqlite_protocol_effect(effect)
+                else f"SQLite recovery conflict task {task_id} requires manual verification; "
+                "automatic retry refused without mutating holdings"
+            )
+            self.store.update_effect(
+                effect_id,
+                fields={"last_error": error_msg},
+                event_type="compensation_retry_refused",
+                event_payload={"task_id": task_id, "error": error_msg},
+                expected_states={"compensation_pending"},
+            )
+            return {
+                "success": False,
+                "effect_id": effect_id,
+                "error": error_msg,
+                "compensation": {
+                    "success": False,
+                    "task_id": task_id,
+                    "supported": False,
+                    "error": error_msg,
+                },
+            }
         result = self.compensation.retry(str(task_id), confirm=True)
         if not result.get("success"):
             self.store.update_effect(

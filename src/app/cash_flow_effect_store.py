@@ -661,6 +661,7 @@ class CashFlowEffectStore:
         event_type: str,
         event_payload: Optional[Dict[str, Any]] = None,
         expected_states: Optional[Iterable[str]] = None,
+        expected_preview_hash: Optional[str] = None,
         allow_applying_transition: bool = False,
     ) -> Dict[str, Any]:
         if state is not None and state not in KNOWN_STATES:
@@ -696,6 +697,9 @@ class CashFlowEffectStore:
         if expected:
             where += f" AND state IN ({','.join('?' for _ in expected)})"
             params.extend(expected)
+        if expected_preview_hash is not None:
+            where += " AND preview_hash = ?"
+            params.append(str(expected_preview_hash))
         with self._connect() as conn:
             cursor = conn.execute(
                 f"UPDATE cash_flow_effects SET {assignments} WHERE {where}",
@@ -703,7 +707,7 @@ class CashFlowEffectStore:
             )
             if cursor.rowcount != 1:
                 current = conn.execute(
-                    "SELECT state, effect_kind, record_id FROM cash_flow_effects WHERE effect_id = ?",
+                    "SELECT state, effect_kind, record_id, preview_hash FROM cash_flow_effects WHERE effect_id = ?",
                     (effect_id,),
                 ).fetchone()
                 if (
@@ -717,6 +721,15 @@ class CashFlowEffectStore:
                         effect_id=effect_id,
                         effect_kind=str(current["effect_kind"]),
                         record_id=str(current["record_id"]),
+                    )
+                if (
+                    expected_preview_hash is not None
+                    and current is not None
+                    and (not expected or str(current["state"]) in expected)
+                    and str(current["preview_hash"] or "") != str(expected_preview_hash)
+                ):
+                    raise ValueError(
+                        "preview hash is stale; review and confirm again"
                     )
                 raise RuntimeError(
                     f"cash-flow effect state conflict: effect_id={effect_id}, "
@@ -781,6 +794,22 @@ class CashFlowEffectStore:
             ).fetchone()
         return self._decode(row) if row else None
 
+    @staticmethod
+    def _is_managed_futu_posting_terminal(effect: Dict[str, Any]) -> bool:
+        """Return True iff a record_only effect is a confirmed managed-Futu posting (not historical baseline)."""
+        if effect.get("state") != "record_only":
+            return False
+        if effect.get("mode") != "apply":
+            return False
+        source = effect.get("source") or {}
+        if source.get("deleted"):
+            return False
+        confirmation = effect.get("confirmation") or {}
+        posting = confirmation.get("futu_posting")
+        if not isinstance(posting, dict) or posting.get("deleted"):
+            return False
+        return bool(str(posting.get("reference") or "").strip())
+
     def get_previous_applied(self, effect_id: str) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
             current = conn.execute(
@@ -792,20 +821,26 @@ class CashFlowEffectStore:
             ).fetchone()
             if not current:
                 return None
-            row = conn.execute(
+            rows = conn.execute(
                 """
                 SELECT * FROM cash_flow_effects
                 WHERE effect_kind = ? AND record_id = ? AND version < ?
-                  AND state = 'applied'
-                ORDER BY version DESC LIMIT 1
+                  AND state IN ('applied', 'record_only')
+                ORDER BY version DESC
                 """,
                 (
                     current["effect_kind"],
                     current["record_id"],
                     current["version"],
                 ),
-            ).fetchone()
-        return self._decode(row) if row else None
+            ).fetchall()
+        for row in rows:
+            decoded = self._decode(row)
+            if decoded["state"] == "applied":
+                return decoded
+            if self._is_managed_futu_posting_terminal(decoded):
+                return decoded
+        return None
 
     def get_previous_version(self, effect: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:

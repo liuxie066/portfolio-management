@@ -1200,6 +1200,23 @@ class FutuBalanceSyncService:
             return result
         result["receipt_persisted"] = True
         result["receipt_refs"] = refs
+        if result.get("success") and getattr(self.storage, "backend_name", None) == "sqlite":
+            accounts_repo = getattr(self.storage, "accounts", None)
+            if accounts_repo is not None and callable(getattr(accounts_repo, "update_account", None)):
+                observed_ts = (
+                    str(getattr(snapshot, "observed_at_utc", None) or "").strip()
+                    or datetime.now(UTC).isoformat().replace("+00:00", "Z")
+                )
+                try:
+                    if accounts_repo.get_account(result["account"]) is not None:
+                        accounts_repo.update_account(
+                            result["account"],
+                            online_sync_at_utc=observed_ts,
+                            actor="futu_sync",
+                            reason=f"futu_sync:{result['sync_run_id']}",
+                        )
+                except Exception:
+                    pass
         return result
 
     def _persist_failed_attempt(

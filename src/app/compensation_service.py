@@ -44,6 +44,129 @@ SUPPORTED_TARGET_TYPES = {
     "HOLDINGS_SNAPSHOT_TARGET_SET",
 }
 
+CASH_FLOW_EFFECT_COMPENSATION_OPS = frozenset({
+    "CASH_FLOW_EFFECT_TARGETS_INCOMPLETE",
+    "CASH_FLOW_EFFECT_SQLITE_RECOVERY_CONFLICT",
+})
+
+_SQLITE_MUTATION_EVIDENCE_KEYS = frozenset({
+    "base_row_version",
+    "base_exact_digest",
+    "row_version",
+    "sqlite_preconditions",
+    "preconditions",
+})
+
+_SQLITE_TARGET_EVIDENCE_KEYS = frozenset({
+    "precondition",
+    "preconditions",
+    "sqlite_preconditions",
+    "base_row_version",
+    "base_exact_digest",
+    "row_version",
+})
+
+
+def compensation_target_has_sqlite_evidence(target: Any) -> bool:
+    """Return True if a compensation target carries SQLite-only protocol or version evidence."""
+    if not isinstance(target, dict):
+        return False
+    if target.get("type") == "SQLITE_RECOVERY_CONFLICT_MANUAL_REVIEW":
+        return True
+    if target.get("storage_backend") not in (None, "", "feishu"):
+        return True
+    if any(key in target for key in _SQLITE_TARGET_EVIDENCE_KEYS):
+        return True
+    before = target.get("before")
+    if isinstance(before, dict) and (
+        "row_version" in before or "exact_digest" in before
+    ):
+        return True
+    mutation = target.get("mutation")
+    if isinstance(mutation, dict) and any(
+        key in mutation for key in _SQLITE_MUTATION_EVIDENCE_KEYS
+    ):
+        return True
+    return False
+
+
+def cash_flow_compensation_has_sqlite_evidence(
+    payload: Any,
+    *,
+    operation_type: Optional[str] = None,
+) -> bool:
+    """Shared SQLite-protocol detector for cash-flow compensation tasks and targets."""
+    if operation_type == "CASH_FLOW_EFFECT_SQLITE_RECOVERY_CONFLICT":
+        return True
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("manual_resolution_required"):
+        return True
+    if payload.get("storage_backend") not in (None, "", "feishu"):
+        return True
+    if "sqlite_preconditions" in payload or "preconditions" in payload:
+        return True
+    targets = payload.get("targets")
+    if isinstance(targets, list):
+        for target in targets:
+            if compensation_target_has_sqlite_evidence(target):
+                return True
+    return False
+
+def _compensation_target_is_first_insert(target: Any) -> bool:
+    """Return True if a holding/cash target represents a first-time row creation."""
+    if not isinstance(target, dict):
+        return False
+    if target.get("type") not in {"CASH_TARGET_SET", "HOLDING_TARGET_SET", "HOLDING_ZERO_DELETE"}:
+        return False
+    mutation = target.get("mutation")
+    if not isinstance(mutation, dict):
+        return False
+    base_record_id = mutation.get("base_record_id")
+    return (
+        not isinstance(base_record_id, str)
+        or not base_record_id.strip()
+        or target.get("before") is None
+    )
+
+
+def cash_flow_compensation_lacks_backend_provenance(
+    payload: Any,
+    *,
+    operation_type: Optional[str] = None,
+) -> bool:
+    """Return True for legacy bare first-insert cash-flow tasks without Feishu provenance.
+
+    A cash-flow compensation task without explicit ``storage_backend="feishu"`` and
+    without valid ``legacy_audit`` whose targets include any first-time insert
+    (empty ``base_record_id`` / ``before is None``) cannot be distinguished from a
+    pre-fix SQLite first-insert task and must be refused for automatic execution.
+    """
+    if not isinstance(payload, dict):
+        return False
+    targets = payload.get("targets")
+    if not isinstance(targets, list) or not targets:
+        return False
+    is_cash_flow_task = operation_type in CASH_FLOW_EFFECT_COMPENSATION_OPS or any(
+        isinstance(target, dict) and target.get("type") == "CASH_TARGET_SET"
+        for target in targets
+    )
+    if not is_cash_flow_task:
+        return False
+    if payload.get("storage_backend") == "feishu":
+        return False
+    legacy_audit = payload.get("legacy_audit")
+    if (
+        isinstance(legacy_audit, dict)
+        and legacy_audit.get("decision") == "mark_compensation_pending"
+        and bool(str(legacy_audit.get("observed_snapshot_digest") or "").strip())
+        and isinstance(legacy_audit.get("observed_targets"), list)
+        and bool(legacy_audit.get("observed_targets"))
+    ):
+        return False
+    return any(_compensation_target_is_first_insert(target) for target in targets)
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -162,7 +285,10 @@ class CompensationService:
             error=str(error),
             related_record_id=related_record_id,
         )
-        mirror_eligible = self._payload_is_supported(payload)
+        mirror_eligible = self._payload_is_supported(
+            payload,
+            operation_type=operation_type,
+        )
         with host_quiesce_shared(data_dir=self._quiesce_data_dir()), process_lock(f"compensation:{task.task_id}"):
             self._append_event({
                 "event": "CREATED",
@@ -280,6 +406,14 @@ class CompensationService:
             task = self.get_task(task_id)
             if task is None:
                 raise ValueError(f"compensation task not found: {task_id}")
+            if not task.get("supported"):
+                return {
+                    "success": False,
+                    "status": task.get("status"),
+                    "task_id": task_id,
+                    "supported": False,
+                    "error": "legacy or unsupported compensation payload; automatic retry refused",
+                }
             if task.get("status") == CompensationStatus.RESOLVED.value:
                 return {"success": True, **task, "already_resolved": True}
 
@@ -484,10 +618,9 @@ class CompensationService:
                     if key not in {"event", "operation_type", "account", "payload", "created_at"}:
                         current[key] = value
             targets = (current.get("payload") or {}).get("targets")
-            current["supported"] = bool(
-                isinstance(targets, list)
-                and targets
-                and all(self._target_is_supported(target) for target in targets)
+            current["supported"] = self._payload_is_supported(
+                current.get("payload"),
+                operation_type=current.get("operation_type"),
             )
             current["target_count"] = len(targets) if isinstance(targets, list) else 0
             current.setdefault(
@@ -499,13 +632,43 @@ class CompensationService:
             )
         return folded
 
-    def _payload_is_supported(self, payload: Any) -> bool:
-        targets = payload.get("targets") if isinstance(payload, dict) else None
-        return bool(
-            isinstance(targets, list)
-            and targets
-            and all(self._target_is_supported(target) for target in targets)
+    def _payload_is_supported(
+        self,
+        payload: Any,
+        *,
+        operation_type: Optional[str] = None,
+    ) -> bool:
+        if operation_type == "CASH_FLOW_EFFECT_SQLITE_RECOVERY_CONFLICT":
+            return False
+        if not isinstance(payload, dict):
+            return False
+        if payload.get("manual_resolution_required"):
+            return False
+        if (
+            payload.get("storage_backend") not in (None, "", "feishu")
+            or "sqlite_preconditions" in payload
+            or "preconditions" in payload
+        ):
+            return False
+        targets = payload.get("targets")
+        if not isinstance(targets, list) or not targets:
+            return False
+        is_cash_flow_task = operation_type in CASH_FLOW_EFFECT_COMPENSATION_OPS or any(
+            isinstance(target, dict) and target.get("type") == "CASH_TARGET_SET"
+            for target in targets
         )
+        if is_cash_flow_task and (
+            cash_flow_compensation_has_sqlite_evidence(
+                payload,
+                operation_type=operation_type,
+            )
+            or cash_flow_compensation_lacks_backend_provenance(
+                payload,
+                operation_type=operation_type,
+            )
+        ):
+            return False
+        return all(self._target_is_supported(target) for target in targets)
 
     @staticmethod
     def _target_is_supported(target: Any) -> bool:
