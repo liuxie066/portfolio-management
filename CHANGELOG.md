@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.35 - 2026-12-18
+
+- Preserve exact `avg_cost` precision end-to-end across holdings, snapshots, Futu balance sync, and reconciliation with fail-closed client wire round-trip and fresh-readback checks.
+- Add shared option market close evaluation, allowlist-sanitized NAV parity precheck/diagnostics, and explicit foreign-currency FX confirmation coverage reporting.
+- Stabilize non-Futu valuation evidence ordering and single-batch parity prefetch, and add backward-compatible SQLite schema v2 lossless source timestamp storage.
+
 ## 0.2.34 - 2026-12-17
 
 - Keep Feishu as the default and add optional SQLite storage with migration audits, shadow comparisons, consistent backups and empty-directory recovery.
