@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
+import hashlib
+import json
 import logging
 import sqlite3
 from typing import Any, Dict, List, Optional
@@ -32,15 +34,86 @@ from .accounts import ensure_account_in_tx
 
 
 _BEIJING_TZ = timezone(timedelta(hours=8))
+_PENDING_IMPORT_RAW_META_KEY = "feishu_import_pending_cash_flow_raw_sources"
+
+
+def pending_cash_flow_row_fingerprint(row_values: Dict[str, Any]) -> str:
+    """Stable SHA-256 over normalized SQLite cash_flow business columns."""
+    canonical = {
+        "record_id": row_values.get("record_id"),
+        "flow_date": row_values.get("flow_date"),
+        "account": row_values.get("account"),
+        "broker": row_values.get("broker"),
+        "amount": row_values.get("amount"),
+        "currency": row_values.get("currency"),
+        "flow_type": row_values.get("flow_type"),
+        "exchange_rate": row_values.get("exchange_rate"),
+        "cny_amount": row_values.get("cny_amount"),
+        "dedup_key": row_values.get("dedup_key"),
+        "source": row_values.get("source"),
+        "remark": row_values.get("remark"),
+        "source_updated_at": row_values.get("source_updated_at"),
+    }
+    return hashlib.sha256(
+        json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _is_incomplete_cash_flow_row(row: sqlite3.Row) -> bool:
+    return any(
+        row[col] is None
+        for col in ("flow_type", "exchange_rate", "cny_amount", "dedup_key", "source")
+    )
+
+
+def _load_pending_import_raw_sources(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
+    meta_row = conn.execute(
+        "SELECT value FROM db_meta WHERE key = ?",
+        (_PENDING_IMPORT_RAW_META_KEY,),
+    ).fetchone()
+    if meta_row is None or not meta_row["value"]:
+        return {}
+    try:
+        parsed = json.loads(str(meta_row["value"]))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def _row_to_raw_cash_flow_record(
     row: sqlite3.Row,
     *,
     fetched_at: datetime,
+    pending_raw_sources: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> RawCashFlowRecord:
+    record_id = str(row["record_id"])
+    if pending_raw_sources and _is_incomplete_cash_flow_row(row):
+        entry = pending_raw_sources.get(record_id)
+        if isinstance(entry, dict) and isinstance(entry.get("raw_fields"), dict):
+            current_fp = pending_cash_flow_row_fingerprint({
+                "record_id": record_id,
+                "flow_date": row["flow_date"],
+                "account": row["account"],
+                "broker": row["broker"],
+                "amount": row["amount"],
+                "currency": row["currency"],
+                "flow_type": row["flow_type"],
+                "exchange_rate": row["exchange_rate"],
+                "cny_amount": row["cny_amount"],
+                "dedup_key": row["dedup_key"],
+                "source": row["source"],
+                "remark": row["remark"],
+                "source_updated_at": row["source_updated_at"],
+            })
+            if entry.get("row_fingerprint") == current_fp:
+                return RawCashFlowRecord(
+                    record_id=record_id,
+                    raw_fields=dict(entry["raw_fields"]),
+                    source="sqlite",
+                    fetched_at=fetched_at,
+                )
     return RawCashFlowRecord(
-        record_id=str(row["record_id"]),
+        record_id=record_id,
         raw_fields={
             "flow_date": row["flow_date"],
             "account": row["account"],
@@ -66,6 +139,8 @@ def _dict_to_cash_flow(data: Dict[str, Any]) -> CashFlow:
         flow_date = (
             flow_date.astimezone(_BEIJING_TZ).date() if flow_date.tzinfo else flow_date.date()
         )
+    elif isinstance(flow_date, (int, float)) and not isinstance(flow_date, bool):
+        flow_date = datetime.fromtimestamp(float(flow_date) / 1000.0, tz=_BEIJING_TZ).date()
     elif isinstance(flow_date, str):
         candidate = flow_date.strip()
         if candidate:
@@ -134,7 +209,19 @@ class SqliteCashFlowRepository:
             rows = conn.execute(
                 "SELECT * FROM cash_flow ORDER BY flow_date ASC, record_id ASC"
             ).fetchall()
-        return [_row_to_raw_cash_flow_record(row, fetched_at=ts) for row in rows]
+        pending_raw_sources = (
+            _load_pending_import_raw_sources(conn)
+            if any(_is_incomplete_cash_flow_row(row) for row in rows)
+            else None
+        )
+        return [
+            _row_to_raw_cash_flow_record(
+                row,
+                fetched_at=ts,
+                pending_raw_sources=pending_raw_sources,
+            )
+            for row in rows
+        ]
 
     def get_raw_cash_flows(
         self,
