@@ -336,3 +336,48 @@ Purpose: track Feishu schema migration status. This is a system-only table.
 ## Retired Tables
 
 - `price_cache` is no longer an active Feishu table. Price cache operations use local cache storage. Do not create or maintain `price_cache` in Feishu for new setups.
+
+## SQLite Primary Storage Schema (v1)
+
+When `storage.backend: sqlite` is configured, `${PM_DATA_DIR}/portfolio.sqlite3`
+(or `storage.sqlite.path`, permissions `0600`) is the primary business database.
+Connections are short-lived and explicitly closed in `finally` blocks. Write
+connections enable `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`,
+`PRAGMA foreign_keys = ON`, `PRAGMA busy_timeout = 10000`, and
+`PRAGMA temp_store = MEMORY`; read-only connections use `?mode=ro` plus
+`PRAGMA query_only = ON`.
+
+Numeric columns are stored as canonical `TEXT` decimals without intermediate
+`float` rounding on SQLite write paths (valid domain: `|quantity| < 10^12` with
+up to 12 decimal places; `0 <= price/avg_cost < 10^9` with up to 8 decimal
+places; `1 <= contract_multiplier <= 10^6`; cash/MMF/pending and cash-flow
+amounts quantized to `0.01` `ROUND_HALF_UP`). Financial sums and weights must
+never use SQL `SUM()` or numeric `ORDER BY` on `TEXT` columns; aggregation runs
+in Python under `decimal.localcontext(prec=80)` with 6-decimal `ROUND_HALF_UP`
+weights.
+
+Core tables defined in `src/storage/sqlite/schema.py` (DDL v1):
+
+| Table | Primary / Unique Keys | Purpose & Key Invariants |
+|---|---|---|
+| `schema_migrations` | `version` (PK), `migration_id` (UNIQUE) | Tracks applied SQLite schema versions and checksums |
+| `db_meta` | `key` (PK) | Stores monotonic `write_seq` (seeded `'0'`) and import metadata |
+| `accounts` | `account_id` (PK) | Registered account metadata, `account_kind`, `sync_mode` (classification metadata only; never replaces `futu.profiles` or `FutuSyncEvidenceStore`), `nav_enabled`, display-only `start_year`, `online_sync_at_utc`, `manual_snapshot_at_utc`, `status` (`active`\|`archived`) |
+| `account_groups` | `group_id` (PK), `name` (UNIQUE) | Lightweight multi-account view metadata (`display_order`, `archived`) |
+| `account_group_members` | `(group_id, account_id)` (PK) | Pure relation mapping (`ON DELETE CASCADE` on group, `ON DELETE RESTRICT` on account); never copies holdings or writes composite NAV |
+| `holdings` | `record_id` (PK), `UNIQUE(account, broker, asset_id)` | Current positions/cash; atomic `row_version = row_version + 1` on every write; preserves `legacy_created_at`/`legacy_updated_at` separately from UTC timestamps |
+| `cash_flow` | `record_id` (PK), `dedup_key` (UNIQUE), `client_request_id` (UNIQUE) | External deposits/withdrawals; preserves un-reconciled manual rows; enforces 64-char `request_digest` whenever `client_request_id IS NOT NULL`; indexed on `idx_cash_flow_manual_scope(account, flow_date, currency)` for Python-normalized duplicate detection |
+| `nav_history` | `record_id` (PK), `UNIQUE(account, date)` | Per-account independent share-based daily NAV; lossless `details_json` preserving `finality`; written atomically with `holdings_snapshot` |
+| `holdings_snapshot` | `record_id` (PK), `dedup_key` (UNIQUE), `UNIQUE(as_of, account, asset_id, broker)` | Per-NAV-date auditable holdings snapshot written in the same transaction as `nav_history` |
+| `transactions_archive` | `record_id` (PK), `dedup_key` (UNIQUE), `UNIQUE(account, request_id)` | Optional read-only historical trade archive (never used by NAV) |
+| `holding_audit_log` | `audit_id` (PK AUTOINCREMENT) | Lightweight audit log for manual holding/cash-flow/account/group mutations |
+| `effect_apply_receipts` | `effect_id` (PK), partial unique `(futu_posting_account, futu_posting_reference)` | Written in the same SQLite transaction as CASH holding mutations; backs deterministic `recover` and prevents duplicate Futu posting reference claims |
+
+Companion technical workflow databases under `${PM_DATA_DIR}`:
+- `cash_flow_effects.sqlite3`: Cash Flow effect versions, fingerprints, events, and effect receipts.
+- `pm_operation_state.sqlite3`: FX confirmations, durable Futu refresh inbox (`_connect_inbox_accept` keeps its dedicated 1-second timeout), NAV/operation receipt outboxes, and MMF transfer records.
+
+Together with local evidence directories (`futu_sync_receipts/`,
+`nav_valuation_evidence/`, `compensation_tasks.jsonl`) and optional external
+`FUTU_MMF_FUNDING_DIR` manifests, these three SQLite databases form the
+consistent recovery set captured by `pm storage backup --mode consistent-recovery`.

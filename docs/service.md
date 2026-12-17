@@ -53,12 +53,21 @@ require a positive total. A known zero amount remains zero. The existing flexibl
 row schema is unchanged; consumers must preserve nullable valuation evidence
 rather than display it as a known zero.
 
-The service is unauthenticated and both binds to and accepts loopback clients only by default.
-The ASGI application enforces the actual client IP, so direct Uvicorn startup does not bypass
-this boundary and forwarding headers are not trusted. Binding to `0.0.0.0` or accepting any
-non-loopback client requires `--allow-remote` (or explicit
-`PORTFOLIO_SERVICE_ALLOW_REMOTE=1` for direct ASGI startup) and an authenticated outer network
-boundary.
+The primary listener (`127.0.0.1:8765`) is unauthenticated and loopback-only.
+`scripts/serve.py` enforces `proxy_headers=False` and `forwarded_allow_ips=[]`,
+so `X-Forwarded-For`, `X-Real-IP`, `Forwarded`, and `FORWARDED_ALLOW_IPS` can
+never spoof client IPs. Every non-Lynx route (`/api/v1/*` including
+`/api/v1/agent/*`, legacy aliases, `/health`, `/quality/status`, `/nav/record`,
+`/daily-nav-job`, `/report/*`, and `/internal/*`) unconditionally rejects
+non-loopback sockets or non-loopback TCP peers with `403 LOOPBACK_ONLY_ROUTE`,
+regardless of legacy `--allow-remote` / `PORTFOLIO_SERVICE_ALLOW_REMOTE`.
+
+To expose `/api/lynx/v1/*` over a private encrypted network (such as Tailscale
+WireGuard), enable `service.lynx_api.enabled: true` and set a private/Tailscale
+`service.lynx_api.bind_host` (and optional `service.lynx_api.bind_port`, default
+`8766`). `scripts/serve.py` binds both the loopback socket and the private Lynx
+socket inside the same Uvicorn process (`uvicorn.Server.serve(sockets=[...])`)
+so there is only one `lifespan` and one `FutuRefreshWorker`.
 
 
 For a long-running Linux loopback service, render and explicitly enable the
@@ -72,13 +81,97 @@ systemctl status portfolio-management-api.service
 The generated unit runs `scripts/serve.py --host 127.0.0.1 --port 8765`, restarts
 on failure, and is independent from the NAV/Futu timers. It never adds
 `--allow-remote`; this is the supported boundary for a same-host
-options-monitor Copilot reader.
+options-monitor Copilot reader. When enabling the optional Lynx API on Linux,
+pass `--enable-lynx-api` to `scripts/install_linux.py` (or configure
+`service.lynx_api.enabled: true` in `config.yaml`) so the unit loads encrypted
+credential `pm-lynx-api-token` (plus optional rotation/read credentials).
 
 Config keys:
 
 - `service.host` / `PORTFOLIO_SERVICE_HOST`
 - `service.port` / `PORTFOLIO_SERVICE_PORT`
 - `service.url` / `PORTFOLIO_SERVICE_URL`
+- `service.backup_quiesce.enabled` / `PM_BACKUP_ONLINE_QUIESCE_ENABLED`
+- `service.lynx_api.enabled` / `PM_LYNX_API_ENABLED`
+- `service.lynx_api.bind_host` / `PM_LYNX_API_BIND_HOST`
+- `service.lynx_api.bind_port` / `PM_LYNX_API_BIND_PORT`
+- `service.lynx_api.allowed_cidrs` / `PM_LYNX_API_ALLOWED_CIDRS` (default: `127.0.0.1/32`, `::1/128`, `100.64.0.0/10`)
+
+## Lynx API (`/api/lynx/v1/*`)
+
+The Lynx contract is versioned separately from OM V1:
+
+- OpenAPI artifact: `contracts/lynx-api/v1.openapi.json` (verified by
+  `python -m scripts.export_lynx_openapi --check`).
+- OM V1 contract (`contracts/om-api/v1.openapi.json`, verified by
+  `python -m scripts.export_om_openapi --check`) remains unchanged across all
+  13 `/api/v1/*` routes with zero added fields.
+- Response headers: `X-PM-Lynx-API-Version: portfolio.lynx.v1` and
+  `Cache-Control: no-store`.
+- Authentication: CIDR allowlist check (`403 REMOTE_CIDR_DENIED`) followed by
+  constant-time (`hmac.compare_digest`) Bearer token validation via systemd
+  encrypted credentials (`pm-lynx-api-token`, optional
+  `pm-lynx-api-secondary-token`, `pm-lynx-api-read-token`,
+  `pm-lynx-api-read-secondary-token`) or macOS Keychain.
+
+Route categories and side-effect boundaries:
+
+1. **Read-only routes (`read` scope, zero writes across all 3 DBs and JSONL)**:
+   - `GET /api/lynx/v1/health`
+   - `GET /api/lynx/v1/accounts`
+   - `GET /api/lynx/v1/accounts/{account_id}/overview`
+   - `GET /api/lynx/v1/accounts/{account_id}/nav`
+   - `GET /api/lynx/v1/accounts/{account_id}/distribution`
+   - `GET /api/lynx/v1/accounts/{account_id}/holdings`
+   - `GET /api/lynx/v1/groups`
+   - `GET /api/lynx/v1/groups/{group_id}/overview`
+   - `POST /api/lynx/v1/groups/adhoc/overview` (`read` scope, read-only ad-hoc
+     80-digit `Decimal` aggregation; always returns `composite_nav_supported: false`)
+   - `GET /api/lynx/v1/cash-flows`
+   - `GET /api/lynx/v1/cash-flows/effects`
+   - `GET /api/lynx/v1/status/sync-and-gaps`
+2. **Standard financial fact writes (`write` scope; default `dry_run=true, confirm=false`; zero writes unless `dry_run=false` and `confirm=true`)**:
+   - `POST /api/lynx/v1/accounts/{account_id}/holdings`
+   - `PATCH /api/lynx/v1/holdings/{record_id}`
+   - `POST /api/lynx/v1/accounts/{account_id}/holdings/batch-snapshot`
+   - `POST /api/lynx/v1/cash-flows` (managed Futu accounts accept canonical
+     `"富途"` to enter the posting-voucher flow; non-canonical Futu aliases
+     fail with `422 NON_CANONICAL_FUTU_BROKER`)
+   - `POST /api/lynx/v1/cash-flows/{record_id}/fx-confirm`
+   - `POST /api/lynx/v1/cash-flows/effects/{effect_id}/recover` (SQLite
+     receipt-protocol `cash_flow` `applying` recovery only; `dry_run=true` is
+     strictly read-only across all three branches)
+   - `POST /api/lynx/v1/accounts/{account_id}/futu-sync`
+3. **Bounded workflow transitions (`write` scope)**:
+   - `POST /api/lynx/v1/cash-flows/{record_id}/discover` (writes workflow scan
+     state in `cash_flow_effects.sqlite3` only)
+   - `POST /api/lynx/v1/cash-flows/effects/{effect_id}/preview` (checks state
+     first; writes preview state and issues `preview_hash` in
+     `cash_flow_effects.sqlite3` only)
+   - `POST /api/lynx/v1/cash-flows/effects/{effect_id}/confirm` (requires
+     `confirm=true` + `preview_hash` + required `futu_posting`/`external_action`)
+4. **Non-financial metadata routes (`write` scope; writes `accounts`/`account_groups`/`account_group_members`/`holding_audit_log` only)**:
+   - `POST /api/lynx/v1/accounts`, `PATCH /api/lynx/v1/accounts/{account_id}`
+     (archiving requires `confirm=true`)
+   - `POST /api/lynx/v1/groups`, `PATCH /api/lynx/v1/groups/{group_id}`,
+     `DELETE /api/lynx/v1/groups/{group_id}` (requires `confirm=true`; deletes
+     group mapping only)
+
+## Online Backup Quiesce Barrier (`/internal/backup-quiesce/*`)
+
+Loopback-only internal coordination endpoints used by
+`pm storage backup --mode consistent-recovery --quiesce-mode online` when
+`service.backup_quiesce.enabled: true`:
+
+- `GET /internal/backup-quiesce/status`
+- `POST /internal/backup-quiesce/acquire` (bounded TTL lease; pauses new
+  `FutuRefreshWorker` claims and rejects new HTTP writes / durable refresh
+  admissions with `503 SERVICE_BACKUP_QUIESCING`)
+- `POST /internal/backup-quiesce/release`
+
+While the online quiesce lease is active, `backup_consistent_recovery` acquires
+`${PM_DATA_DIR}/locks/host-quiesce.lock` `LOCK_EX` across all writers before
+taking same-point SQLite online backups and evidence copies.
 
 ## Read Endpoints
 

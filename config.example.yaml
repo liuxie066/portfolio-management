@@ -28,6 +28,22 @@ service:
   host: 127.0.0.1
   port: 8765
   url: ""
+  # Enable loopback /internal/backup-quiesce/* for online consistent-recovery backups
+  # (must be set true before enabling the default online portfolio-sqlite-backup.timer).
+  backup_quiesce:
+    enabled: false
+  # Optional private-network Lynx API (/api/lynx/v1/*); Bearer tokens are delivered
+  # only through systemd encrypted credentials (pm-lynx-api-token) or macOS Keychain.
+  # Do not define token/secondary_token/read_token/read_secondary_token/tokens/read_tokens
+  # keys (not even empty placeholders) in config.yaml.
+  lynx_api:
+    enabled: false
+    bind_host: ""
+    bind_port: 8766
+    allowed_cidrs:
+      - 127.0.0.1/32
+      - ::1/128
+      - 100.64.0.0/10
 
 quality:
   # Use a PM-specific secret in production; never reuse the OM read token.

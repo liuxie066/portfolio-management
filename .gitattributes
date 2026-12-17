@@ -11,6 +11,7 @@
 /scripts/install_linux.py -export-ignore
 /scripts/install_macos.py -export-ignore
 /scripts/macos_preflight.sh -export-ignore
+/scripts/migrate_feishu_to_sqlite.py -export-ignore
 /scripts/migrate_schema.py -export-ignore
 /scripts/nav_history_repair.py -export-ignore
 /scripts/pm.py -export-ignore

@@ -75,10 +75,10 @@ python3 -m venv .venv
 ./.venv/bin/pip install -r requirements.txt
 
 # 先审计计划，不写系统文件
-python3 scripts/install_linux.py --json
+./.venv/bin/python scripts/install_linux.py --json
 
 # 仅在下文 canonical 角色映射和两份 encrypted credentials 都已验证后执行
-sudo python3 scripts/install_linux.py --apply
+sudo ./.venv/bin/python scripts/install_linux.py --apply
 ```
 
 安装脚本会验证但不生成、不覆盖
@@ -94,7 +94,11 @@ sudo python3 scripts/install_linux.py --apply
 - `/etc/systemd/system/portfolio-cash-flow-scan.timer`
 - `/etc/systemd/system/portfolio-management-api.service`
 - `/etc/systemd/system/portfolio-quality-refresh.service`
+- `/etc/systemd/system/portfolio-quality-refresh.timer`
 - `/etc/systemd/system/portfolio-receipt-dispatch.service`
+- `/etc/systemd/system/portfolio-receipt-dispatch.timer`
+- `/etc/systemd/system/portfolio-sqlite-backup.service`
+- `/etc/systemd/system/portfolio-sqlite-backup.timer`（默认禁用）
 - `/etc/systemd/system/portfolio-holdings-event-listener.service`
 - `/etc/systemd/system/portfolio-feishu-preflight.service`（默认禁用）
 
@@ -140,16 +144,17 @@ Agent 是业务权限主体；Listener 只是事件入口。Listener 进程收�
 
 systemd 按业务需要最小授权：
 
-| Unit | Agent | Listener |
-|---|---:|---:|
-| morning/evening Futu + NAV | 是 | 否 |
-| cash-flow scan | 是 | 否 |
-| loopback API | 是 | 否 |
-| quality refresh | 是 | 否 |
-| receipt dispatcher | 是 | 否 |
-| holdings/cash-flow event listener | 是 | 是 |
-| Feishu secure preflight | 是 | 是 |
-| 一次性 event subscribe | 否 | 是 |
+| Unit | Agent | Listener | Lynx API |
+|---|---:|---:|---:|
+| morning/evening Futu + NAV | 是（`feishu` 或开启通知） | 否 | 否 |
+| cash-flow scan | 是（`feishu` 或开启通知） | 否 | 否 |
+| loopback / Lynx HTTP API | 是（`feishu` 或开启通知） | 否 | 仅 `--enable-lynx-api` / `service.lynx_api.enabled: true` |
+| quality refresh | 是（`feishu` 或开启通知） | 否 | 否 |
+| receipt dispatcher | 是（`feishu` 或开启通知） | 否 | 否 |
+| sqlite consistent backup | 否 | 否 | 否 |
+| holdings/cash-flow event listener | 是（仅 `feishu`） | 是（仅 `feishu`） | 否 |
+| Feishu secure preflight | 是（`feishu` 或开启通知） | 是（仅 `feishu`） | 仅启用 Lynx 时 |
+| 一次性 event subscribe | 否 | 是（仅 `feishu`） | 否 |
 
 先通过组织认可的安全终端流程把两份 Secret 加密到 systemd credential store。
 下面的示例使用隐藏输入；Secret 不进入命令行参数、shell history、YAML 或 env：
@@ -240,7 +245,64 @@ curl -H "Authorization: Bearer $PM_QUALITY_READ_TOKEN" \
   http://127.0.0.1:8765/quality/status
 ```
 
-安装器始终生成 unit，但只有显式传入 `--enable-api-service` 才会执行 `systemctl enable --now`。unit 固定运行 `scripts/serve.py --host 127.0.0.1 --port 8765`，不使用 `--allow-remote`，也不依赖两个 timer。普通业务接口仍只依赖 loopback 边界；质量接口额外要求独立只读 token。禁止把服务直接绑定或转发到非 loopback 网络。
+安装器始终生成 unit，但只有显式传入 `--enable-api-service` 才会执行 `systemctl enable --now`。unit 固定运行 `scripts/serve.py --host 127.0.0.1 --port 8765`，不使用 `--allow-remote`，也不依赖两个 timer。普通业务接口仍只依赖 loopback 边界；质量接口额外要求独立只读 token。禁止把 `/api/v1/*`、`/health` 或 `/quality/status` 暴露到非 loopback 网络。
+
+### 可选：启用私网 Lynx API 与加密凭据
+
+需要让 Lynx 前端通过 Tailscale/私网加密链路访问 `/api/lynx/v1/*` 时：
+
+1. 先用 `systemd-ask-password` + `systemd-creds encrypt` 准备加密 Bearer Token（严禁将明文 Token 写入 `config.yaml`、env 或命令行参数）：
+
+```bash
+sudo install -d -m 0700 /etc/credstore.encrypted
+systemd-ask-password "Lynx API Write Token" | \
+  sudo systemd-creds encrypt --name=pm-lynx-api-token - \
+  /etc/credstore.encrypted/pm-lynx-api-token
+
+# 可选：轮换备选写 Token 与只读 Token
+# pm-lynx-api-secondary-token / pm-lynx-api-read-token / pm-lynx-api-read-secondary-token
+```
+
+2. 在 `/etc/portfolio-management/config.yaml` 中启用非秘密配置（严禁写入任何 `token` / `secondary_token` / `read_token` / `read_secondary_token` / `tokens` / `read_tokens` 键，含空串或空列表占位；目标 `EnvironmentFile` 中同样禁止 `PM_LYNX_API_*TOKEN*` 键，否则安装器会在写入前拒绝）：
+
+```yaml
+service:
+  backup_quiesce:
+    enabled: true
+  lynx_api:
+    enabled: true
+    bind_host: "100.x.y.z"   # Tailscale / 私网 IP，禁止 0.0.0.0 或公网地址
+    bind_port: 8766
+    allowed_cidrs:
+      - 127.0.0.1/32
+      - ::1/128
+      - 100.64.0.0/10
+```
+
+3. 在应用目录 `/opt/portfolio-management/current` 下使用 `sudo ./.venv/bin/python scripts/install_linux.py --apply --enable-lynx-api`（若部署使用非默认目录或运行用户，按需附加原 `--app-dir`、`--config-file`、`--data-dir`、`--reports-dir`、`--run-user` 等参数；可按需加 `--include-lynx-secondary-token`、`--include-lynx-read-token`、`--include-lynx-read-secondary-token`）重新渲染 `portfolio-management-api.service`，使 unit 注入 `LoadCredentialEncrypted=pm-lynx-api-token`。`scripts/serve.py` 以单进程双监听模式（`proxy_headers=False`）运行，非 loopback 请求任何非 `/api/lynx/v1/*` 路由均固定返回 `403 LOOPBACK_ONLY_ROUTE`。
+
+## 启用 SQLite 一致恢复集定时热备
+
+`storage.backend: sqlite` 下，安装器会生成独立的 `portfolio-sqlite-backup.service` 与 `portfolio-sqlite-backup.timer`（默认禁用，不注入任何飞书或 Lynx 密钥）：
+
+- 默认触发：`*-*-* 03:30:00 Asia/Shanghai`（可用 `--sqlite-backup-on-calendar` 覆盖）。
+- 执行命令：`/usr/bin/flock -n /var/lock/portfolio-management-sqlite-backup.lock <app_dir>/scripts/portfolio_scheduled_job.sh sqlite-backup`，默认传 `PM_BACKUP_QUIESCE_MODE=online` 与 `PM_BACKUP_TIMEOUT=30`，每次在 `${PM_BACKUP_DIR:-${PM_DATA_DIR}/backups}/consistent-recovery-<UTC时间戳>-<PID>` 生成新的三库一致恢复集与 `manifest.json`。
+- 在线热备要求先启用 `service.backup_quiesce.enabled: true`（或在 `/etc/portfolio-management/portfolio-management.env` 设置 `PM_BACKUP_ONLINE_QUIESCE_ENABLED=true`）并确保 `portfolio-management-api.service` 在线，否则 fail closed（`ONLINE_QUIESCE_NOT_ENABLED` / `ONLINE_QUIESCE_UNAVAILABLE`），绝不产出跨时点混合副本。当有效模式为 `online` 且在线静默未开启时，`install_linux.py --apply --enable-sqlite-backup-timer` 会在写盘前直接拒绝（仅渲染不启用 timer 或显式 `--sqlite-backup-quiesce-mode maintenance` / `PM_BACKUP_QUIESCE_MODE=maintenance` 仍允许）。后续重跑安装器若未显式传入 `--sqlite-backup-*` 覆盖参数，会自动保留既有已安装备份单元中的静默模式、超时与 `OnCalendar` 设置。
+
+```bash
+# 在应用目录（默认 /opt/portfolio-management/current）下使用项目虚拟环境执行；
+# 确认已启用 service.backup_quiesce.enabled: true（或 PM_BACKUP_ONLINE_QUIESCE_ENABLED=true），
+# 若部署使用非默认目录或运行用户，按需附加原 --app-dir/--config-file/--data-dir/--reports-dir/--run-user 参数
+cd /opt/portfolio-management/current
+sudo ./.venv/bin/python scripts/install_linux.py --apply --enable-sqlite-backup-timer
+systemctl list-timers portfolio-sqlite-backup.timer
+
+# 触发首次在线热备并验证 manifest.json
+sudo systemctl start portfolio-sqlite-backup.service
+systemctl status portfolio-sqlite-backup.service --no-pager
+```
+
+当 `storage.backend: sqlite` 时，`portfolio-holdings-event-listener.service` 必须保持停用且禁止启用（`--enable-holdings-event-listener` 会被安装器拒绝）。若同时关闭 `notifications.feishu.enabled: false`，运行单元不要求飞书凭据；若保留 `notifications.feishu.enabled: true`，仅需 Agent 凭据 `pm-feishu-agent-app-secret`，无需 Listener 凭据。完整迁移切库与 T0/T1 边界见 `docs/migrations.md`。
 
 ## 启用质量 artifact 刷新
 
@@ -320,8 +382,10 @@ feishu:
 `feishu.receipt.*` 同样不会自动映射；必须由操作者核对应用身份后显式填入
 canonical Agent/Listener 字段。
 已存在的目标 EnvironmentFile 始终原样保留；安装器只在文件不存在时
-生成不含 Feishu Secret 的默认文件。Canonical 非秘密 env 值可参与
-角色映射校验；它们与 YAML 同时存在时必须一致。
+生成不含 Feishu Secret 的默认文件。若已有目标 EnvironmentFile 中设置了
+`PORTFOLIO_CONFIG_FILE`，其解析后的路径必须与 `--config-file` 一致，否则安装器
+在计划与应用阶段均会在写盘前拒绝，防止校验与运行时实际加载的 YAML 发生分叉。
+Canonical 非秘密 env 值可参与角色映射校验；它们与 YAML 同时存在时必须一致。
 
 生产 secure mode 不会回退到任何明文 Secret。Futu 真实写入成功或失败都会分别
 发送回执；多账户 NAV 任务会再发送一条汇总回执。dry-run 不发送。
@@ -391,13 +455,18 @@ canonical Agent/Listener 字段。
 生成 `dist/portfolio-management-X.Y.Z.tar.gz` 与 `dist/SHA256SUMS`；未提交改动不进入
 发布包。测试、开发流程/评审记录、历史决策、CI 和发布脚本不在用户包内。
 
-必须保留 `VERSION`、`config.example.yaml`、运行入口与调度脚本、质量刷新读取的
+必须保留 `VERSION`、`config.example.yaml`、运行入口与调度脚本（含
+`scripts/migrate_feishu_to_sqlite.py`、`src/storage/sqlite/*`、
+`src/service/{auth,lynx_http}.py`）、质量刷新读取的
 `contracts/quality-monitoring/quality_status.v1.schema.json`，以及 `check-live` 仍检查
-存在性的 `docs/schema.md`。变更资源路径时同步调整白名单和归档/离线安装回归测试。
+存在性的 `docs/schema.md`；开发/导出工具（含 `scripts/export_om_openapi.py` 与
+`scripts/export_lynx_openapi.py`）排除在运行包之外。变更资源路径时同步调整白名单和归档/离线安装回归测试。
 
 ## 产品 Release 的同提交检查契约
 
-`vX.Y.Z` tag 发布先原生调用 `quality-contract.yml`，在同一 `github.sha` 上执行既有契约检查和发布边界测试；只有成功才进入 publisher。它是项目发布契约，不代表动态读取或替代 GitHub 管理员保护规则，也不等同全量业务回归。`pm-api-v*` 契约验证流程保持独立。
+`vX.Y.Z` tag 发布先原生调用 `quality-contract.yml`，在同一 `github.sha` 上执行
+`python -m scripts.export_om_openapi --check`、`python -m scripts.export_lynx_openapi --check`
+与既有契约检查和发布边界测试；只有成功才进入 publisher。它是项目发布契约，不代表动态读取或替代 GitHub 管理员保护规则，也不等同全量业务回归。`pm-api-v*` 契约验证流程保持独立。
 
 publisher 核对 checkout HEAD、VERSION 和远端 tag 剥离后的 commit；创建或公开草稿前再次核对 tag。已有公开 Release 只有身份匹配才能复用。读取错误不会当作 Release 不存在；Release 按 tag 查询的 HTTP 404 后，还需使用既有写权限身份分页查询草稿（最多 10 页，每页 100 条）；仅完整列表确认没有同名 Release 才进入创建分支，重复匹配、列表错误或超出上限均拒绝。创建保留 `gh release create --verify-tag --generate-notes --fail-on-no-commits`，显式指定相同 SHA，并在同次 CLI 调用中上传运行包和校验文件；草稿继续使用 `gh release edit --draft=false`。复用已有公开版本或公开草稿前，必须核对两个附件的名称、大小与 GitHub SHA-256 digest；缺失或不符时停止，人工核实，不自动覆盖附件。发布后读回也校验附件。
 
@@ -432,9 +501,12 @@ releases 根之外；其它布局应先单独核定，不能仅换参数操作�
 常驻服务入口以实际进程的 Python 和脚本参数核对；安装器生成的 Listener `pm`
 launcher 也受支持，无须为升级改写 systemd 单元。无法读取或不匹配时仍拒绝切换。
 
-升级暂停原本 active 的固定 PM timers，复用 scheduled、quality、receipts 三把
-已安装作业锁；锁忙或 oneshot 仍运行则终止切换。缺少作业锁不会被重建成 root 私有
-文件。保持原本 inactive/disabled/masked 的 timer，不自动启用停用的服务。
+升级暂停原本 active 的固定 PM timers（以及已安装且 active 的可选
+`portfolio-sqlite-backup.timer`），复用 scheduled、quality、receipts 三把
+已安装作业锁，并在可选备份锁 `/var/lock/portfolio-management-sqlite-backup.lock`
+存在时一并获取互斥锁；锁忙或 oneshot（含已安装的可选备份作业）仍运行则终止切换。
+旧实例未安装可选备份单元或尚未生成可选备份锁时不会阻塞升级，也不会将缺失作业锁
+重建成 root 私有文件。保持原本 inactive/disabled/masked 的 timer，不自动启用停用的服务。
 切换后复用 credential preflight，核对本次新 invocation 的两个成功命令及作业完成，
 再在同一 10 秒启动观察窗口内轮询两个常驻服务的实际进程身份、目录和 loopback health；每次重试重新核对进程，不凭旧健康结果放行。持续不匹配或超时仍失败。失败时恢复实际前序并重做
 验收；代码回退不撤销业务写入或外部消息。补偿无法验收时保留触发暂停，记录恢复
