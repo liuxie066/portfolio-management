@@ -1,6 +1,7 @@
 """Repository for the Feishu holdings_snapshot table."""
 from __future__ import annotations
 
+import inspect
 from decimal import Decimal
 from typing import Any, Dict, Iterable, List
 
@@ -43,13 +44,8 @@ class SnapshotsRepository:
     @classmethod
     def project_holding_snapshot(cls, snapshot: HoldingSnapshot) -> HoldingSnapshot:
         """Project a HoldingSnapshot onto Feishu's persisted wire precision and reject lossy numerics."""
-        projected = snapshot
-        if projected.avg_cost is not None:
-            persisted_avg = Decimal(str(projected.avg_cost))
-            if projected.exact_avg_cost != persisted_avg:
-                projected = projected.model_copy(update={"avg_cost": persisted_avg})
-        cls._assert_feishu_snapshot_precision(projected)
-        return projected
+        cls._assert_feishu_snapshot_precision(snapshot)
+        return snapshot
 
     @staticmethod
     def _assert_feishu_snapshot_precision(
@@ -89,9 +85,9 @@ class SnapshotsRepository:
                 )
             return
         persisted_avg = Decimal(str(snapshot.avg_cost))
-        if snapshot.exact_avg_cost != persisted_avg:
+        if snapshot.exact_avg_cost != persisted_avg or Decimal(str(float(snapshot.exact_avg_cost))) != snapshot.exact_avg_cost:
             raise ValueError(
-                "Feishu holdings_snapshot avg_cost exceeds 2-decimal persistence precision: "
+                "Feishu holdings_snapshot avg_cost cannot round-trip losslessly through float wire representation: "
                 f"exact={snapshot.exact_avg_cost}, persisted={persisted_avg}; "
                 "project snapshot rows via storage.project_holding_snapshot before planning"
             )
@@ -99,7 +95,7 @@ class SnapshotsRepository:
     @staticmethod
     def _snapshot_fields(snapshot: HoldingSnapshot) -> Dict[str, Any]:
         return {
-            key: value
+            key: (float(snapshot.exact_avg_cost) if snapshot.exact_avg_cost is not None else None) if key == "avg_cost" else value
             for key, value in snapshot.model_dump(mode="python").items()
             if key != "record_id"
         }
@@ -122,6 +118,7 @@ class SnapshotsRepository:
             "holdings_snapshot",
             filter_str=self._slice_filter(account=account, as_of=as_of),
             field_names=self.PROJECTION_FIELDS,
+            **({"parse_float": Decimal} if "parse_float" in inspect.signature(self.client.list_records).parameters else {}),
         )
         rows: list[HoldingSnapshot] = []
         errors: list[str] = []
@@ -133,6 +130,7 @@ class SnapshotsRepository:
                 fields = self._from_feishu_fields(
                     dict((record or {}).get("fields") or {}),
                     "holdings_snapshot",
+                    preserve_decimal=True,
                 )
                 rows.append(HoldingSnapshot(record_id=record_id, **fields))
             except (TypeError, ValueError) as exc:
@@ -163,11 +161,12 @@ class SnapshotsRepository:
                 f'CurrentValue.[as_of] >= "{escaped_start}"'
             ),
             field_names=self.PROJECTION_FIELDS,
+            **({"parse_float": Decimal} if "parse_float" in inspect.signature(self.client.list_records).parameters else {}),
         )
         return [
             {
                 "record_id": record["record_id"],
-                **self._from_feishu_fields(record["fields"], "holdings_snapshot"),
+                **self._from_feishu_fields(record["fields"], "holdings_snapshot", preserve_decimal=True),
             }
             for record in records
         ]

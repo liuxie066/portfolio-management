@@ -15,7 +15,7 @@ import re
 import sqlite3
 from typing import Any, Iterable, Mapping
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA_TABLES = (
     "schema_migrations",
@@ -645,3 +645,11 @@ def verify_sqlite_schema_matches(
             raise RuntimeError(
                 f"{label} table {act_spec['tbl_name']} has unexpected partial UNIQUE index: {idx_name}"
             )
+
+
+V2_SCHEMA_MIGRATION_DDL = """
+ALTER TABLE holdings ADD COLUMN legacy_created_at_raw_json TEXT;
+ALTER TABLE holdings ADD COLUMN legacy_updated_at_raw_json TEXT;
+ALTER TABLE cash_flow ADD COLUMN source_updated_at_raw_json TEXT;
+ALTER TABLE nav_history ADD COLUMN source_updated_at_raw_json TEXT;
+"""

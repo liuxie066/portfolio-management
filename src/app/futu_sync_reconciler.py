@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Sequence
 from decimal import Decimal, ROUND_HALF_UP
+from src.domain.holding_values import canonical_holding_number
 from typing import Any
 
 from src.models import (
@@ -124,8 +125,20 @@ class FutuSyncReconciler:
         for asset_id in sorted(set(expected_positions) | set(actual)):
             expected = expected_positions.get(asset_id)
             stored = actual.get(asset_id)
-            expected_quantity = _decimal(expected.quantity if expected else 0)
-            actual_quantity = _decimal(stored.quantity if stored else 0)
+            if expected is None:
+                expected_quantity = Decimal("0")
+            elif hasattr(expected, "exact_quantity"):
+                exact_quantity = expected.exact_quantity
+                expected_quantity = exact_quantity if exact_quantity is not None else Decimal("0")
+            else:
+                expected_quantity = _decimal(expected.quantity)
+            if stored is None:
+                actual_quantity = Decimal("0")
+            elif hasattr(stored, "exact_quantity"):
+                exact_quantity = stored.exact_quantity
+                actual_quantity = exact_quantity if exact_quantity is not None else Decimal("0")
+            else:
+                actual_quantity = _decimal(stored.quantity)
             if expected_quantity != actual_quantity:
                 quantity_diff.append(_field_difference(
                     asset_id=asset_id,
@@ -136,12 +149,18 @@ class FutuSyncReconciler:
                     requested=expected_quantity,
                     record_id=stored.record_id if stored is not None else None,
                 ))
-            expected_cost = (
-                _money(expected.average_cost)
-                if expected is not None and expected_quantity != 0
-                else None
-            )
-            actual_cost = _money(stored.avg_cost) if stored else None
+            if expected is None or expected_quantity == 0:
+                expected_cost = None
+            elif hasattr(expected, "exact_average_cost"):
+                expected_cost = expected.exact_average_cost
+            else:
+                expected_cost = _exact_optional_decimal(expected.average_cost)
+            if stored is None:
+                actual_cost = None
+            elif hasattr(stored, "exact_avg_cost"):
+                actual_cost = stored.exact_avg_cost
+            else:
+                actual_cost = _exact_optional_decimal(stored.avg_cost)
             if expected_cost != actual_cost:
                 cost_diff.append(_field_difference(
                     asset_id=asset_id,
@@ -370,11 +389,7 @@ def _number_text(value: Any) -> str | None:
         return str(value)
     if not number.is_finite():
         return str(value)
-    if number == 0:
-        return "0"
-    if number == number.to_integral():
-        return str(number.quantize(Decimal("1")))
-    return format(number.normalize(), "f")
+    return canonical_holding_number(number)
 
 
 def _enum_text(value: Any) -> Any:
@@ -414,3 +429,9 @@ def _overall_status(datasets: dict[str, dict[str, Any]]) -> str:
     if statuses == {"trusted"}:
         return "trusted"
     return "untrusted"
+
+
+def _exact_optional_decimal(value: Any) -> Decimal | None:
+    if value is None:
+        return None
+    return value if isinstance(value, Decimal) else Decimal(str(value))

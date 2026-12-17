@@ -639,14 +639,14 @@ class FeishuClient:
         return records
 
     def get_record_strict(self, table_name: str, record_id: str,
-                          *, deadline: float | None = None) -> Dict:
+                          *, deadline: float | None = None, parse_float=None) -> Dict:
         """获取单条记录（严格模式）：任何错误直接抛出。"""
         app_token, table_id = self._get_table_config(table_name)
         endpoint = f"/bitable/v1/apps/{app_token}/tables/{table_id}/records/{record_id}"
 
         data = self._request('GET', endpoint, **(
             {'deadline': deadline, '_stage': f'{table_name}_read'} if deadline is not None else {}
-        ))
+        ), **({'parse_float': parse_float} if parse_float is not None else {}))
         # API returns {'record': {...}} for get_record
         rec = data.get('record') if isinstance(data, dict) else None
         if rec and isinstance(rec, dict):

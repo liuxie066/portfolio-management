@@ -18,6 +18,8 @@ Implements v7 §3.1, §4.3, & §5.3:
 """
 from __future__ import annotations
 
+from src.storage.sqlite.connection import _table_has_column, encode_source_timestamp, sync_holding_source_timestamps
+
 from contextlib import ExitStack
 from datetime import date, datetime
 from decimal import Decimal
@@ -888,6 +890,7 @@ class ManualHoldingService:
                         now_utc,
                     ),
                 )
+                sync_holding_source_timestamps(conn, new_record_id, now_legacy, created=True)
                 conn.execute(
                     "UPDATE accounts SET manual_snapshot_at_utc = ?, updated_at_utc = ? WHERE account_id = ?",
                     (now_utc, now_utc, account_id),
@@ -1138,6 +1141,8 @@ class ManualHoldingService:
                 db_updates["data_source"] = "manual"
                 db_updates["manual_snapshot_at_utc"] = now_utc
                 db_updates["legacy_updated_at"] = now_legacy
+                if _table_has_column(conn, "holdings", "legacy_updated_at_raw_json"):
+                    db_updates["legacy_updated_at_raw_json"] = encode_source_timestamp(now_legacy)[1]
                 db_updates["updated_at_utc"] = now_utc
 
                 set_clauses = [f"{col} = ?" for col in db_updates]
@@ -1599,6 +1604,7 @@ class ManualHoldingService:
                             now_utc,
                         ),
                     )
+                    sync_holding_source_timestamps(conn, new_rid, now_legacy, created=True)
                     after = _serialize_holding_row(
                         _row_to_decimal_dict(
                             conn.execute("SELECT * FROM holdings WHERE record_id = ?", (new_rid,)).fetchone()
@@ -1658,6 +1664,7 @@ class ManualHoldingService:
                             code="SNAPSHOT_PREVIEW_STALE",
                             status_code=409,
                         )
+                    sync_holding_source_timestamps(conn, rid, now_legacy, created=False)
                     after = _serialize_holding_row(
                         _row_to_decimal_dict(
                             conn.execute("SELECT * FROM holdings WHERE record_id = ?", (rid,)).fetchone()
@@ -1705,6 +1712,7 @@ class ManualHoldingService:
                             code="SNAPSHOT_PREVIEW_STALE",
                             status_code=409,
                         )
+                    sync_holding_source_timestamps(conn, rid, now_legacy, created=False)
                     after = _serialize_holding_row(
                         _row_to_decimal_dict(
                             conn.execute("SELECT * FROM holdings WHERE record_id = ?", (rid,)).fetchone()

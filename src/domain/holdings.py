@@ -33,6 +33,7 @@ class ProviderNumericFact:
     state: ProviderValueState
     value: Optional[float]
     raw: Any = None
+    decimal_value: Optional[Decimal] = None
 
     @classmethod
     def parse(cls, raw: Any) -> "ProviderNumericFact":
@@ -47,7 +48,7 @@ class ProviderNumericFact:
             if not _PROVIDER_NUMBER_PATTERN.fullmatch(normalized):
                 return cls(ProviderValueState.INVALID, None, raw)
         try:
-            parsed = Decimal(str(raw).strip())
+            parsed = raw if isinstance(raw, Decimal) else Decimal(str(raw).strip())
         except (InvalidOperation, AttributeError, TypeError, ValueError):
             return cls(ProviderValueState.INVALID, None, raw)
         if not parsed.is_finite():
@@ -58,7 +59,7 @@ class ProviderNumericFact:
             return cls(ProviderValueState.INVALID, None, raw)
         if not isfinite(value):
             return cls(ProviderValueState.INVALID, None, raw)
-        return cls(ProviderValueState.VALID, value, raw)
+        return cls(ProviderValueState.VALID, value, raw, parsed)
 
     @property
     def is_valid(self) -> bool:

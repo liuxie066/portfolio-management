@@ -9,7 +9,8 @@ from src.asset_utils import detect_asset_type, detect_market_type
 from .cache import PriceCachePolicy, market_type_from_asset_type
 from .classifier import canonicalize_pricing_code
 from .fixed import fixed_quote_factory
-from .payload import normalize_price_payload, remaining_timeout
+from .payload import batch_fetched_at_scope, normalize_price_payload, remaining_timeout
+from src.time_utils import bj_now_naive
 from .providers.tencent_batch import fetch_tencent_quotes_batch
 from .providers.us_batch import fetch_us_batch
 
@@ -49,117 +50,118 @@ class BatchPricePlanner:
         deadline: float | None = None,
     ) -> Dict[str, Dict]:
         """Fetch quotes without allowing work to outlive the caller deadline."""
-        del use_concurrent  # compatibility flag; deadline safety requires synchronous ownership
-        name_map = name_map or {}
-        original_by_canonical: Dict[str, List[str]] = {}
-        primary_by_canonical: Dict[str, str] = {}
-        for raw_code in codes or []:
-            original = (raw_code or "").strip()
-            canonical = canonicalize_pricing_code(original)
-            if not canonical:
-                continue
-            original_by_canonical.setdefault(canonical, []).append(original)
-            primary_by_canonical.setdefault(canonical, original)
-
-        results: Dict[str, Dict] = {}
-        stale_cache: Dict[str, Dict] = {}
-        to_fetch: List[str] = []
-        cache_policy = PriceCachePolicy(
-            self.fetcher.storage,
-            enabled=bool(self.fetcher.use_cache),
-            writable=bool(getattr(self.fetcher, "cache_writes", True)),
-        )
-
-        for canonical in original_by_canonical:
-            primary = primary_by_canonical[canonical]
-            cached_quote = cache_policy.get(
-                canonical,
-                force_refresh=force_refresh,
-                accept_stale=accept_stale_when_closed,
-                max_stale_after_expiry_sec=max_stale_after_expiry_sec,
-            )
-            if cached_quote is not None:
-                payload = cached_quote.to_payload()
-                payload["code"] = primary
-                if cached_quote.stale:
-                    stale_cache[canonical] = payload
-                else:
-                    results[canonical] = payload
+        with batch_fetched_at_scope(bj_now_naive().isoformat()):
+            del use_concurrent  # compatibility flag; deadline safety requires synchronous ownership
+            name_map = name_map or {}
+            original_by_canonical: Dict[str, List[str]] = {}
+            primary_by_canonical: Dict[str, str] = {}
+            for raw_code in codes or []:
+                original = (raw_code or "").strip()
+                canonical = canonicalize_pricing_code(original)
+                if not canonical:
                     continue
+                original_by_canonical.setdefault(canonical, []).append(original)
+                primary_by_canonical.setdefault(canonical, original)
 
-            if use_cache_only:
-                if canonical in stale_cache:
-                    results[canonical] = stale_cache[canonical]
-                continue
+            results: Dict[str, Dict] = {}
+            stale_cache: Dict[str, Dict] = {}
+            to_fetch: List[str] = []
+            cache_policy = PriceCachePolicy(
+                self.fetcher.storage,
+                enabled=bool(self.fetcher.use_cache),
+                writable=bool(getattr(self.fetcher, "cache_writes", True)),
+            )
 
-            fixed = fixed_quote_factory(canonical)
-            if fixed is not None:
-                _, fixed_factory = fixed
-                try:
-                    payload = fixed_factory(canonical, lambda: self._fetch_rates(deadline))
+            for canonical in original_by_canonical:
+                primary = primary_by_canonical[canonical]
+                cached_quote = cache_policy.get(
+                    canonical,
+                    force_refresh=force_refresh,
+                    accept_stale=accept_stale_when_closed,
+                    max_stale_after_expiry_sec=max_stale_after_expiry_sec,
+                )
+                if cached_quote is not None:
+                    payload = cached_quote.to_payload()
                     payload["code"] = primary
-                    results[canonical] = payload
-                except Exception:
+                    if cached_quote.stale:
+                        stale_cache[canonical] = payload
+                    else:
+                        results[canonical] = payload
+                        continue
+
+                if use_cache_only:
                     if canonical in stale_cache:
                         results[canonical] = stale_cache[canonical]
-                continue
+                    continue
 
-            to_fetch.append(canonical)
+                fixed = fixed_quote_factory(canonical)
+                if fixed is not None:
+                    _, fixed_factory = fixed
+                    try:
+                        payload = fixed_factory(canonical, lambda: self._fetch_rates(deadline))
+                        payload["code"] = primary
+                        results[canonical] = payload
+                    except Exception:
+                        if canonical in stale_cache:
+                            results[canonical] = stale_cache[canonical]
+                    continue
 
-        if to_fetch:
-            other_codes: List[str] = []
-            us_codes: List[str] = []
-            canonical_asset_types: Dict[str, Any] = {}
-            canonical_names: Dict[str, str] = {}
-            for canonical in to_fetch:
-                primary = primary_by_canonical[canonical]
-                asset_type = self._mapped_value(asset_type_map, primary, canonical)
-                if asset_type is None and primary.upper().endswith((".US", ".HK", ".SH", ".SZ")):
-                    asset_type = detect_asset_type(primary)[0]
-                if asset_type is not None:
-                    canonical_asset_types[canonical] = asset_type
-                canonical_names[canonical] = self._mapped_value(name_map, primary, canonical, "")
-                market_type = market_type_from_asset_type(
-                    canonical,
-                    asset_type,
-                    detect_market_type(primary),
-                )
-                if market_type == "us":
-                    if not skip_us:
-                        us_codes.append(canonical)
-                else:
-                    other_codes.append(canonical)
+                to_fetch.append(canonical)
 
-            try:
-                if other_codes:
-                    results.update(
-                        self.fetch_non_us(
-                            other_codes,
-                            canonical_names,
-                            asset_type_map=canonical_asset_types,
-                            deadline=deadline,
-                            force_refresh=force_refresh,
-                            market_closed_ttl_multiplier=market_closed_ttl_multiplier,
-                        )
+            if to_fetch:
+                other_codes: List[str] = []
+                us_codes: List[str] = []
+                canonical_asset_types: Dict[str, Any] = {}
+                canonical_names: Dict[str, str] = {}
+                for canonical in to_fetch:
+                    primary = primary_by_canonical[canonical]
+                    asset_type = self._mapped_value(asset_type_map, primary, canonical)
+                    if asset_type is None and primary.upper().endswith((".US", ".HK", ".SH", ".SZ")):
+                        asset_type = detect_asset_type(primary)[0]
+                    if asset_type is not None:
+                        canonical_asset_types[canonical] = asset_type
+                    canonical_names[canonical] = self._mapped_value(name_map, primary, canonical, "")
+                    market_type = market_type_from_asset_type(
+                        canonical,
+                        asset_type,
+                        detect_market_type(primary),
                     )
-                if us_codes:
-                    results.update(
-                        fetch_us_batch(
-                            self.fetcher,
-                            us_codes,
-                            canonical_names,
-                            stale_cache,
-                            deadline=deadline,
+                    if market_type == "us":
+                        if not skip_us:
+                            us_codes.append(canonical)
+                    else:
+                        other_codes.append(canonical)
+
+                try:
+                    if other_codes:
+                        results.update(
+                            self.fetch_non_us(
+                                other_codes,
+                                canonical_names,
+                                asset_type_map=canonical_asset_types,
+                                deadline=deadline,
+                                force_refresh=force_refresh,
+                                market_closed_ttl_multiplier=market_closed_ttl_multiplier,
+                            )
                         )
-                    )
-            except TimeoutError:
-                pass
+                    if us_codes:
+                        results.update(
+                            fetch_us_batch(
+                                self.fetcher,
+                                us_codes,
+                                canonical_names,
+                                stale_cache,
+                                deadline=deadline,
+                            )
+                        )
+                except TimeoutError:
+                    pass
 
-            for canonical in other_codes + us_codes:
-                if canonical not in results and canonical in stale_cache:
-                    results[canonical] = stale_cache[canonical]
+                for canonical in other_codes + us_codes:
+                    if canonical not in results and canonical in stale_cache:
+                        results[canonical] = stale_cache[canonical]
 
-        return self._map_results_to_originals(results, original_by_canonical)
+            return self._map_results_to_originals(results, original_by_canonical)
 
     def fetch_non_us(
         self,

@@ -23,6 +23,9 @@ from src.models import CashFlow
 from src.process_lock import process_lock
 
 from ..connection import (
+    _table_has_column,
+    encode_source_timestamp,
+    decode_source_timestamp,
     NumericDomainError,
     SqliteConnectionManager,
     canonical_decimal_text,
@@ -54,6 +57,8 @@ def pending_cash_flow_row_fingerprint(row_values: Dict[str, Any]) -> str:
         "remark": row_values.get("remark"),
         "source_updated_at": row_values.get("source_updated_at"),
     }
+    if row_values.get("source_updated_at_raw_json") is not None:
+        canonical["source_updated_at_raw_json"] = row_values["source_updated_at_raw_json"]
     return hashlib.sha256(
         json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -104,6 +109,7 @@ def _row_to_raw_cash_flow_record(
                 "source": row["source"],
                 "remark": row["remark"],
                 "source_updated_at": row["source_updated_at"],
+                "source_updated_at_raw_json": row["source_updated_at_raw_json"] if "source_updated_at_raw_json" in row.keys() else None,
             })
             if entry.get("row_fingerprint") == current_fp:
                 return RawCashFlowRecord(
@@ -126,7 +132,7 @@ def _row_to_raw_cash_flow_record(
             "exchange_rate": row["exchange_rate"],
             "source": row["source"],
             "remark": row["remark"],
-            "updated_at": row["source_updated_at"],
+            "updated_at": decode_source_timestamp(row, raw_col="source_updated_at_raw_json", text_col="source_updated_at"),
         },
         source="sqlite",
         fetched_at=fetched_at,
@@ -334,9 +340,7 @@ class SqliteCashFlowRepository:
                     if record_id is not None
                     else (str(facts.record_id).strip() or f"cf_{uuid.uuid4().hex[:16]}")
                 )
-                source_updated_at = (
-                    str(facts.updated_at) if facts.updated_at is not None else None
-                )
+                source_updated_at, source_updated_at_raw_json, _ = encode_source_timestamp(facts.updated_at)
                 conn.execute(
                     """
                     INSERT INTO cash_flow(
@@ -366,6 +370,8 @@ class SqliteCashFlowRepository:
                         now_utc,
                     ),
                 )
+                if _table_has_column(conn, "cash_flow", "source_updated_at_raw_json"):
+                    conn.execute("UPDATE cash_flow SET source_updated_at_raw_json = ? WHERE record_id = ?", (source_updated_at_raw_json, new_record_id))
                 bump_write_seq(conn)
                 return facts.with_record_id(new_record_id).to_cash_flow()
 

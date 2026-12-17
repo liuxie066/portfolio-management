@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import os
+import json
+import math
 from pathlib import Path
 import sqlite3
 import threading
 from typing import Any, Iterator, Optional
 
 from src.domain.holding_values import canonical_holding_number
-from src.models import AssetType, FUTU_PENDING_ASSET_ID
+from src.models import AssetType, FUTU_PENDING_ASSET_ID, DATETIME_FORMAT
 from src.process_lock import host_quiesce_shared, resolve_quiesce_data_dir
 from src.time_utils import remaining_timeout
 
@@ -356,3 +358,68 @@ class SqliteConnectionManager:
             finally:
                 active_paths.discard(resolved_key)
                 conn.close()
+
+
+def encode_source_timestamp(value: Any) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Encode source audit facts without collapsing their JSON type or milliseconds."""
+    if value is None:
+        return None, None, None
+    if isinstance(value, bool):
+        raise ValueError("invalid timestamp value")
+    zone = timezone(timedelta(hours=8))
+    if isinstance(value, (int, float)) or (
+        isinstance(value, Decimal) and type(value).__name__ == "_JsonFloatDecimal"
+    ):
+        try:
+            numeric = float(value)
+            if not math.isfinite(numeric):
+                raise ValueError("invalid timestamp value")
+            seconds = numeric / 1000 if abs(numeric) >= 100_000_000_000 else numeric
+            text = datetime.fromtimestamp(seconds, tz=zone).strftime(DATETIME_FORMAT)
+        except (ValueError, OverflowError, OSError) as exc:
+            raise ValueError("invalid timestamp value") from exc
+        raw = json.dumps(value if isinstance(value, int) else numeric, allow_nan=False)
+        return text, raw, None
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError("invalid timestamp value")
+        rendered = format(value, "f")
+    elif isinstance(value, datetime):
+        local = value.astimezone(zone).replace(tzinfo=None) if value.tzinfo else value
+        rendered = local.strftime(DATETIME_FORMAT)
+    elif isinstance(value, date):
+        rendered = value.isoformat()
+    elif isinstance(value, str):
+        if value == "":
+            return None, None, "empty_string->NULL"
+        rendered = value
+    else:
+        raise ValueError("invalid timestamp value")
+    return rendered, json.dumps(rendered, ensure_ascii=False), None
+
+
+def decode_source_timestamp(row: sqlite3.Row, *, raw_col: str, text_col: str) -> Any:
+    """Read v2 raw JSON, retaining the legacy fallback for v1 and upgraded rows."""
+    if raw_col in row.keys() and row[raw_col] is not None:
+        return json.loads(row[raw_col])
+    return row[text_col]
+
+
+def _table_has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    return any(row["name"] == column for row in conn.execute(f"PRAGMA table_info({table})"))
+
+
+def sync_holding_source_timestamps(
+    conn: sqlite3.Connection, record_id: str, updated_at: str, *, created: bool = False,
+) -> None:
+    """Keep raw audit facts current inside a holding write, safely skipping v1."""
+    if not _table_has_column(conn, "holdings", "legacy_updated_at_raw_json"):
+        return
+    raw = encode_source_timestamp(updated_at)[1]
+    if created:
+        conn.execute(
+            "UPDATE holdings SET legacy_created_at_raw_json = ?, legacy_updated_at_raw_json = ? WHERE record_id = ?",
+            (raw, raw, record_id),
+        )
+    else:
+        conn.execute("UPDATE holdings SET legacy_updated_at_raw_json = ? WHERE record_id = ?", (raw, record_id))

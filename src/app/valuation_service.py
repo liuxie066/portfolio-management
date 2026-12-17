@@ -47,6 +47,9 @@ class ValuationService:
         holdings_provenance: Mapping[str, Any] | None = None,
         option_nav_date: Any = None,
         valuation_fx: Mapping[str, Any] | None = None,
+        calendar: Any = None,
+        option_close_now_utc: Any = None,
+        option_close_fetcher: Any = None,
     ) -> PortfolioValuation:
         normalized = self.calculate_normalized_valuation(
             account=account,
@@ -66,6 +69,9 @@ class ValuationService:
             holdings_provenance=holdings_provenance,
             option_nav_date=option_nav_date,
             valuation_fx=valuation_fx,
+            calendar=calendar,
+            option_close_now_utc=option_close_now_utc,
+            option_close_fetcher=option_close_fetcher,
         )
         return normalized.to_portfolio_valuation()
 
@@ -86,6 +92,9 @@ class ValuationService:
         holdings_provenance: Mapping[str, Any] | None = None,
         option_nav_date: Any = None,
         valuation_fx: Mapping[str, Any] | None = None,
+        calendar: Any = None,
+        option_close_now_utc: Any = None,
+        option_close_fetcher: Any = None,
     ) -> NormalizedValuationSnapshot:
         account_holdings = (
             list(holdings)
@@ -151,8 +160,12 @@ class ValuationService:
                     rates, evidence = self.price_fetcher.fx_service.fetch_exchange_rates_with_evidence()
                     if evidence["is_stale"]:
                         raise ValueError("stale option FX")
+                option_kwargs = {}
+                for key, value in {"calendar": calendar, "now_utc": option_close_now_utc, "close_fetcher": option_close_fetcher}.items():
+                    if value is not None:
+                        option_kwargs[key] = value
                 prices.update(fetch_option_closes(
-                    option_holdings, option_nav_date, rates,
+                    option_holdings, option_nav_date, rates, **option_kwargs,
                 ))
             except Exception as exc:
                 price_errors.append(f"期权收盘价获取失败: {exc}")

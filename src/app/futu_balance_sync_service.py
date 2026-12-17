@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from src.domain.holding_values import canonical_holding_number
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import json
@@ -123,6 +124,14 @@ class FutuPositionSnapshot:
         object.__setattr__(self, "raw_code", str(self.raw_code or "").strip())
         object.__setattr__(self, "quantity_fact", quantity_fact)
         object.__setattr__(self, "average_cost_fact", average_cost_fact)
+
+    @property
+    def exact_quantity(self) -> Optional[Decimal]:
+        return self.quantity_fact.decimal_value if self.quantity_fact.decimal_value is not None else (Decimal(str(self.quantity)) if self.quantity is not None else None)
+
+    @property
+    def exact_average_cost(self) -> Optional[Decimal]:
+        return self.average_cost_fact.decimal_value if self.average_cost_fact.decimal_value is not None else (Decimal(str(self.average_cost)) if self.average_cost is not None else None)
 
 
 @dataclass(frozen=True)
@@ -1449,7 +1458,7 @@ class FutuBalanceSyncService:
             elif quantity != 0 and position.security_type not in OPTION_SECURITY_TYPES:
                 if position.average_cost_fact.state != ProviderValueState.VALID:
                     errors.append(f"{subject}:average_cost_missing")
-                elif float(position.average_cost) < 0:
+                elif position.exact_average_cost < 0:
                     errors.append(f"{subject}:average_cost_negative")
             if position.currency_explicit and not position.currency_valid:
                 errors.append(f"{subject}:currency_invalid")
@@ -1514,7 +1523,7 @@ class FutuBalanceSyncService:
                 "security_type": str(item.security_type),
                 "quantity": str(item.quantity),
                 "quantity_state": item.quantity_fact.state.value,
-                "average_cost": None if item.average_cost is None else str(item.average_cost),
+                "average_cost": canonical_holding_number(item.exact_average_cost) if item.exact_average_cost is not None else None,
                 "average_cost_state": item.average_cost_fact.state.value,
                 "currency": str(item.currency),
                 "currency_explicit": item.currency_explicit,
@@ -1603,24 +1612,20 @@ class FutuBalanceSyncService:
         replacements: list[Holding] = []
 
         def append_item(asset_id: str, current: Optional[Holding], target: Optional[FutuPositionSnapshot]) -> None:
-            current_quantity = float(current.quantity if current else 0)
-            target_quantity = float(target.quantity if target else 0)
+            current_exact_quantity = current.exact_quantity if current is not None else Decimal("0")
+            target_exact_quantity = target.exact_quantity if target is not None and target.exact_quantity is not None else Decimal("0")
             if target is not None and target.security_type in OPTION_SECURITY_TYPES and target.position_side == "SHORT":
-                target_quantity = -abs(target_quantity)
+                target_exact_quantity = -abs(target_exact_quantity)
+            current_quantity = float(current_exact_quantity)
+            target_quantity = float(target_exact_quantity)
             current_multiplier = current.contract_multiplier if current else None
             multiplier = target.contract_multiplier if target is not None else current_multiplier
             multiplier_changed = current_multiplier != multiplier
-            current_cost = current.avg_cost if current else None
-            target_cost = (
-                self.quantize_money(target.average_cost)
-                if target is not None and target_quantity != 0 and target.average_cost is not None
-                else None
-            )
-            current_exact_quantity = current.exact_quantity if current is not None else Decimal("0")
-            target_exact_quantity = _decimal(target_quantity)
-            quantity_changed = current_exact_quantity != target_exact_quantity
             current_exact_cost = current.exact_avg_cost if current is not None else None
-            target_exact_cost = _decimal(target_cost) if target_cost is not None else None
+            target_exact_cost = target.exact_average_cost if target is not None and target_exact_quantity != 0 else None
+            current_cost = float(current_exact_cost) if current_exact_cost is not None else None
+            target_cost = float(target_exact_cost) if target_exact_cost is not None else None
+            quantity_changed = current_exact_quantity != target_exact_quantity
             cost_changed = current_exact_cost != target_exact_cost
 
             if current is None and target_quantity == 0:
@@ -1683,15 +1688,15 @@ class FutuBalanceSyncService:
                 currency=currency,
             ))
             if action != "unchanged":
-                replacements.append(Holding(
+                replacement = Holding(
                     record_id=current.record_id if current else None,
                     asset_id=asset_id,
                     asset_name=asset_name,
                     asset_type=asset_type,
                     account=account,
                     broker=broker,
-                    quantity=target_quantity,
-                    avg_cost=target_cost,
+                    quantity=target_exact_quantity,
+                    avg_cost=target_exact_cost,
                     contract_multiplier=multiplier,
                     currency=currency,
                     asset_class=current.asset_class if current else asset_class,
@@ -1699,7 +1704,11 @@ class FutuBalanceSyncService:
                     tag=list(current.tag or []) if current else [],
                     created_at=current.created_at if current else None,
                     updated_at=current.updated_at if current else None,
-                ))
+                )
+                # Keep the provider's float provenance for the existing quantity overwrite guard.
+                # Cost remains an exact fact and never inherits the compatibility projection.
+                replacement._quantity_from_float = target is not None and isinstance(target.quantity_fact.raw, float)
+                replacements.append(replacement)
 
         matched: set[str] = set()
         for asset_id in sorted(eligible):

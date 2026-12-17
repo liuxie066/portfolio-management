@@ -195,6 +195,9 @@ linux_agent_pm storage import-feishu --target "${PM_MIGRATION_DIR}/portfolio-sta
 
 - Writes into a new empty file only (`0600`), re-validating every non-null
   `cash_flow.dedup_key == expected_dedup_key`.
+- Schema v2 preserves timestamp JSON types and millisecond values in nullable
+  `*_raw_json` columns alongside human readable timestamp text; existing v1
+  databases and recovery sets remain readable without automatic migration.
 - Preserves original Feishu `record_id` values and original timestamps (including
   `NULL`) in `source_updated_at` / `legacy_updated_at`, stores import time in
   `imported_at_utc`, initializes `db_meta.write_seq = '0'`, and verifies
@@ -230,6 +233,21 @@ linux_agent_pm storage parity-check \
   `evaluate_cash_flow_fx_confirmation()` checks on both backends.
 - Exercises all 13 OM `/api/v1/*` HTTP routes via FastAPI `TestClient` plus
   both existing-final and calculable non-skipped `daily-job --dry-run` scenarios.
+- Scenario B must run after all required option markets have closed (US 16:15
+  New York time; HK 16:30 Hong Kong time), with closing prices available and no
+  finalized NAV for any selected account. `nav_precheck` reports this window;
+  `nav_diagnostics` retains only sanitized stage/error categories and missing
+  price counts. Neither changes the strict scenario comparison or price gates.
+- One FX observation and one union of nonzero, non-option holdings quotes are
+  prefetched for both backends. Existing quote timestamps and cached provenance
+  remain intact; mixed observation batches continue to fail validation.
+- `fx_confirmation_coverage` distinguishes `covered_valid` from zero foreign
+  samples (`uncovered_zero_foreign_cash_flows`), incomplete/missing/stale
+  confirmations (`unverified_invalid_confirmations`), and `parity_mismatch`.
+  Equal missing confirmations do not establish coverage. Historical confirmation
+  row counts must remain unchanged. Synthetic offline fixtures do not establish
+  coverage of real production foreign flows.
+
 
 ### Phase 3: Short Maintenance Window Cutover (T0)
 

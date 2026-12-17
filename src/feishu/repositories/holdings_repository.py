@@ -1,6 +1,7 @@
 """Repository for the Feishu holdings table."""
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+import inspect
 import json
 from math import isfinite
 from typing import Any, Dict, Iterable, List, Optional, Sequence
@@ -22,6 +23,7 @@ from ...domain.holding_mutations import (
     holding_state_digest,
     holding_values,
 )
+from ...domain.holding_values import canonical_holding_number
 from ...domain.holdings import RawHoldingRecord
 from ...time_utils import remaining_timeout
 from ..contracts import get_table_contract
@@ -68,7 +70,7 @@ class HoldingsRepository:
             'broker': holding.broker or '',
             'account': holding.account,
             'quantity': holding.quantity,
-            'avg_cost': holding.avg_cost,
+            'avg_cost': canonical_holding_number(holding.exact_avg_cost) if holding.exact_avg_cost is not None else None,
             'contract_multiplier': holding.contract_multiplier,
             'currency': holding.currency,
             'asset_class': holding.asset_class.value if holding.asset_class else None,
@@ -145,7 +147,7 @@ class HoldingsRepository:
             'broker': canonical.broker,
             'account': canonical.account,
             'quantity': canonical.quantity,
-            'avg_cost': canonical.avg_cost,
+            'avg_cost': canonical_holding_number(canonical.exact_avg_cost) if canonical.exact_avg_cost is not None else None,
             'contract_multiplier': canonical.contract_multiplier,
             'currency': canonical.currency,
             'asset_class': canonical.asset_class.value if canonical.asset_class else None,
@@ -441,6 +443,9 @@ class HoldingsRepository:
         fetched_at = datetime.now(UTC)
         remaining_timeout(deadline, float('inf'))
         read_kwargs = {'deadline': deadline} if deadline is not None else {}
+        read_method = self.client.get_record_strict if requested_record_id is not None else self.client.list_records
+        if 'parse_float' in inspect.signature(read_method).parameters:
+            read_kwargs['parse_float'] = Decimal
         if requested_record_id is not None:
             record = self.client.get_record_strict('holdings', requested_record_id, **read_kwargs)
             records = [record]
@@ -755,19 +760,6 @@ class HoldingsRepository:
         return holdings
 
     @staticmethod
-    def _feishu_projected_holding(holding: Holding) -> Holding:
-        """Project a Holding onto Feishu's persisted 2-decimal avg_cost precision."""
-        canonical = canonical_holding(holding)
-        if canonical.avg_cost is None:
-            return canonical
-        persisted_avg = Decimal(str(canonical.avg_cost))
-        if canonical.exact_avg_cost == persisted_avg:
-            return canonical
-        projected = canonical.model_copy(update={"avg_cost": persisted_avg})
-        projected._avg_cost_from_float = False
-        return projected
-
-    @staticmethod
     def _assert_feishu_quantity_precision(
         exact_quantity: Decimal,
         wire_quantity: Any,
@@ -795,23 +787,20 @@ class HoldingsRepository:
                 target.exact_quantity,
                 wire_qty,
             )
-        if "avg_cost" in target.owned_fields:
-            raw_avg = target.values.get("avg_cost")
-            if raw_avg is None:
-                if target.exact_avg_cost is not None:
-                    raise ValueError(
-                        "Feishu holdings avg_cost target disagrees between values=None and "
-                        f"exact_avg_cost={target.exact_avg_cost}"
-                    )
-                return
-            wire_avg = self._normalize_numeric_field('holdings', 'avg_cost', raw_avg)
-            persisted_dec = Decimal(str(wire_avg))
-            if target.exact_avg_cost != persisted_dec or Decimal(str(raw_avg)) != persisted_dec:
+        if "avg_cost" in target.owned_fields and target.exact_avg_cost is not None:
+            persisted = Decimal(str(float(target.exact_avg_cost)))
+            if persisted != target.exact_avg_cost:
                 raise ValueError(
-                    "Feishu holdings avg_cost exceeds 2-decimal persistence precision: "
-                    f"exact={target.exact_avg_cost}, persisted={persisted_dec}; "
-                    "project holding target to Feishu precision before writing"
+                    "Feishu holdings avg_cost cannot round-trip losslessly through float wire representation: "
+                    f"exact={target.exact_avg_cost}, persisted={persisted}"
                 )
+
+    def _holding_target_wire_fields(self, target: HoldingTarget) -> Dict[str, Any]:
+        self._assert_feishu_target_precision(target)
+        values = dict(target.values)
+        values['quantity'] = float(target.exact_quantity)
+        values['avg_cost'] = float(target.exact_avg_cost) if target.exact_avg_cost is not None else None
+        return values
 
     @staticmethod
     def _wire_mutation_values(values: Dict[str, Any]) -> Dict[str, Any]:
@@ -826,12 +815,12 @@ class HoldingsRepository:
 
         if not isinstance(target, HoldingTarget):
             raise TypeError("replace_holding requires HoldingTarget")
-        self._assert_feishu_target_precision(target)
+        wire_fields = self._holding_target_wire_fields(target)
         _fresh, current = self._fresh_base_for_target(target)
         now = bj_now_naive()
         if current is not None:
             raw_update = {
-                field_name: target.values[field_name]
+                field_name: wire_fields[field_name]
                 for field_name in target.owned_fields
             }
             raw_update['updated_at'] = format_holding_date(now)
@@ -857,7 +846,7 @@ class HoldingsRepository:
             raw_create: Dict[str, Any] = {
                 **target.identity.as_dict(),
                 **{
-                    field_name: target.values[field_name]
+                    field_name: wire_fields[field_name]
                     for field_name in target.owned_fields
                     if target.values[field_name] is not None
                 },
@@ -922,7 +911,7 @@ class HoldingsRepository:
             else:
                 setattr(desired, field_name, value)
         if 'avg_cost' in patch.owned_fields and desired.avg_cost is not None:
-            desired = self._feishu_projected_holding(desired)
+            desired = canonical_holding(desired)
         target = HoldingTarget.from_holdings(
             base=current,
             target=desired,
@@ -952,7 +941,7 @@ class HoldingsRepository:
                     owned.add(optional_field)
             if canonical.tag:
                 owned.add('tag')
-            desired = self._feishu_projected_holding(canonical)
+            desired = canonical_holding(canonical)
         else:
             desired = canonical_holding(base)
             incoming_values = holding_values(canonical)
@@ -962,7 +951,7 @@ class HoldingsRepository:
                 elif field_name == 'quantity':
                     value = canonical.exact_quantity
                 elif field_name == 'avg_cost' and incoming_values[field_name] is not None:
-                    value = Decimal(str(incoming_values[field_name]))
+                    value = canonical.exact_avg_cost
                 else:
                     value = incoming_values[field_name]
                 setattr(desired, field_name, value)
@@ -987,7 +976,7 @@ class HoldingsRepository:
                     owned.add(optional_field)
             if canonical.tag:
                 owned.add('tag')
-            projected = self._feishu_projected_holding(canonical)
+            projected = canonical_holding(canonical)
             return self._apply_holding_target(HoldingTarget.from_holdings(
                 base=None,
                 target=projected,
@@ -1067,7 +1056,7 @@ class HoldingsRepository:
             identity = HoldingIdentity.from_holding(incoming)
             working = working_by_identity.get(identity)
             if working is None:
-                working_by_identity[identity] = self._feishu_projected_holding(incoming)
+                working_by_identity[identity] = canonical_holding(incoming)
                 owned = set(HOLDING_REQUIRED_VALUE_FIELDS)
                 for optional_field in ('avg_cost', 'asset_class', 'industry', 'contract_multiplier'):
                     if getattr(incoming, optional_field) is not None:
@@ -1084,11 +1073,7 @@ class HoldingsRepository:
                     working.quantity = incoming.exact_quantity
                     owned.add('quantity')
                 if 'avg_cost' in explicit:
-                    working.avg_cost = (
-                        Decimal(str(incoming.avg_cost))
-                        if incoming.avg_cost is not None
-                        else None
-                    )
+                    working.avg_cost = incoming.exact_avg_cost
                     working._avg_cost_from_float = False
                     owned.add('avg_cost')
                 if incoming.asset_type == AssetType.OPTION and 'contract_multiplier' in explicit:
@@ -1167,41 +1152,38 @@ class HoldingsRepository:
         now_text = format_holding_date(bj_now_naive())
         update_targets = [item for item in targets if item.base_record_id is not None]
         create_targets = [item for item in targets if item.base_record_id is None]
-        update_payloads = [
-            {
+        update_payloads = []
+        for target in update_targets:
+            wire_fields = self._holding_target_wire_fields(target)
+            update_payloads.append({
                 'record_id': target.base_record_id,
                 'fields': self._to_feishu_fields(
                     self._wire_mutation_values({
-                        **{
-                            field_name: target.values[field_name]
-                            for field_name in target.owned_fields
-                        },
+                        **{field_name: wire_fields[field_name] for field_name in target.owned_fields},
                         'updated_at': now_text,
                     }),
                     'holdings',
                     preserve_none=True,
                 ),
-            }
-            for target in update_targets
-        ]
-        create_payloads = [
-            {
+            })
+        create_payloads = []
+        for target in create_targets:
+            wire_fields = self._holding_target_wire_fields(target)
+            create_payloads.append({
                 'fields': self._to_feishu_fields(
                     self._wire_mutation_values({
                         **target.identity.as_dict(),
                         **{
-                            field_name: target.values[field_name]
+                            field_name: wire_fields[field_name]
                             for field_name in target.owned_fields
-                            if target.values[field_name] is not None
+                            if wire_fields[field_name] is not None
                         },
                         'created_at': now_text,
                         'updated_at': now_text,
                     }),
                     'holdings',
                 )
-            }
-            for target in create_targets
-        ]
+            })
         updated_records: List[Dict[str, Any]] = []
         created_records: List[Dict[str, Any]] = []
         try:
@@ -1280,9 +1262,9 @@ class HoldingsRepository:
         )
         is_cash_like = holding.asset_type in {AssetType.CASH, AssetType.MMF}
         new_quantity = (
-            self._quantize_money(holding.quantity + change)
+            self._quantize_money(holding.exact_quantity + change)
             if is_cash_like
-            else holding.quantity + change
+            else holding.exact_quantity + change
         )
         if new_quantity < -1e-8:
             raise ValueError(
@@ -1413,7 +1395,7 @@ class HoldingsRepository:
             'broker': holding.broker,
             'account': holding.account,
             'quantity': holding.quantity,
-            'avg_cost': holding.avg_cost,
+            'avg_cost': float(holding.exact_avg_cost) if holding.exact_avg_cost is not None else None,
             'contract_multiplier': holding.contract_multiplier,
             'currency': holding.currency,
             'asset_class': holding.asset_class,
@@ -1490,7 +1472,7 @@ class HoldingsRepository:
         )
 
     @staticmethod
-    def _strict_holding_number(value, *, field_name: str) -> float:
+    def _strict_holding_number(value, *, field_name: str) -> Decimal:
         if isinstance(value, bool):
             raise ValueError(f"invalid {field_name}: {value}")
         try:
@@ -1505,7 +1487,7 @@ class HoldingsRepository:
             raise ValueError(f"invalid {field_name}: {value}") from exc
         if not isfinite(result):
             raise ValueError(f"invalid {field_name}: {value}")
-        return result
+        return parsed
 
     @staticmethod
     def _strict_holding_tag(value) -> List[str]:

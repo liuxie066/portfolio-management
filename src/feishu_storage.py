@@ -7,7 +7,7 @@
 import json
 import re
 from datetime import date, datetime, timezone, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Optional, Dict, Any, Mapping
 
 from .models import (
@@ -281,7 +281,6 @@ class FeishuStorage(
             return None
 
         money_fields = {
-            'holdings': {'avg_cost'},
             'transactions': {'price', 'amount', 'fee', 'tax'},
             'cash_flow': {'amount', 'cny_amount'},
             'nav_history': {
@@ -381,7 +380,7 @@ class FeishuStorage(
 
         return result
 
-    def _from_feishu_fields(self, fields: Dict, table: str) -> Dict[str, Any]:
+    def _from_feishu_fields(self, fields: Dict, table: str, *, preserve_decimal: bool = False) -> Dict[str, Any]:
         """将飞书字段格式转换为 Python 字典"""
         result = {}
         number_fields = _wire_fields_by_encoding(table, FieldEncoding.NUMBER)
@@ -402,7 +401,7 @@ class FeishuStorage(
                 continue
 
             if key in number_fields and value != '':
-                parsed = self._parse_float(value)
+                parsed = (self._parse_decimal_number(value) if preserve_decimal or isinstance(value, Decimal) else self._parse_float(value))
                 result[key] = (
                     self._normalize_numeric_field(table, key, parsed)
                     if parsed is not None
@@ -424,37 +423,24 @@ class FeishuStorage(
     # ========== 安全辅助方法 ==========
 
     @staticmethod
-    def _parse_float(value) -> Optional[float]:
-        """解析飞书返回的数字字段，支持逗号分隔符、货币符号、括号负数
-
-        Examples:
-            '3,000.00' -> 3000.0
-            '¥ 50,000.00' -> 50000.0
-            '¥ (209,965.97)' -> -209965.97
-            1234.5 -> 1234.5
-        """
-        if value is None:
+    def _parse_decimal_number(value) -> Optional[Decimal]:
+        if value is None or isinstance(value, bool):
             return None
-        if isinstance(value, (int, float)):
-            return float(value)
-        if not isinstance(value, str):
-            return None
-        s = value.strip()
-        if not s:
-            return None
-        # 检测括号负数格式
-        negative = bool(re.search(r'\(.*\)', s))
-        # 移除货币符号、空格、括号
-        s = re.sub(r'[¥$€£\s()]', '', s)
-        # 移除逗号
-        s = s.replace(',', '')
-        if not s:
-            return None
+        if isinstance(value, str):
+            negative = bool(re.search(r'\(.*\)', value))
+            value = re.sub(r'[¥$€£\s()]', '', value).replace(',', '')
+            if negative:
+                value = '-' + value
         try:
-            result = float(s)
-            return -result if negative else result
-        except ValueError:
+            parsed = value if isinstance(value, Decimal) else Decimal(str(value))
+            return parsed if parsed.is_finite() else None
+        except (InvalidOperation, ValueError, TypeError):
             return None
+
+    @classmethod
+    def _parse_float(cls, value) -> Optional[float]:
+        parsed = cls._parse_decimal_number(value)
+        return float(parsed) if parsed is not None else None
 
     @staticmethod
     def _escape_filter_value(value: str) -> str:

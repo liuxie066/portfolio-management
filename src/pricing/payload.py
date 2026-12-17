@@ -1,12 +1,26 @@
 """Shared price payload normalization helpers."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Mapping
 
 from src.time_utils import bj_now_naive
 from src.time_utils import remaining_timeout as remaining_timeout
 from src.time_utils import sleep_with_deadline as sleep_with_deadline
+
+_BATCH_FETCHED_AT_OVERRIDE: ContextVar[str | None] = ContextVar("batch_fetched_at", default=None)
+
+
+@contextmanager
+def batch_fetched_at_scope(ts: str):
+    token = _BATCH_FETCHED_AT_OVERRIDE.set(ts)
+    try:
+        yield
+    finally:
+        _BATCH_FETCHED_AT_OVERRIDE.reset(token)
+
 
 MONEY_QUANT = Decimal("0.01")
 RATE_QUANT = Decimal("0.000001")
@@ -48,7 +62,7 @@ def normalize_price_payload(payload: Mapping) -> dict:
     """Normalize and validate provider price payloads."""
     result = dict(payload)
     if not result.get("is_from_cache"):
-        result.setdefault("fetched_at", bj_now_naive().isoformat())
+        result.setdefault("fetched_at", _BATCH_FETCHED_AT_OVERRIDE.get() or bj_now_naive().isoformat())
 
     currency = str(result.get("currency") or "CNY").strip().upper()
     if result.get("price") is None:

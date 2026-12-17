@@ -3601,3 +3601,101 @@ def test_r06_t0_rehearsal_rejects_all_skipped_and_mixed_skipped_existing_nav(
     assert ok_res["ok"] is True
     assert ok_res["rehearsal"]["skipped_accounts"] == []
     assert ok_res["rehearsal"]["calculated_accounts"] == ["hb", "sy"]
+
+@pytest.mark.parametrize('currency', ['USD', 'HKD'])
+@pytest.mark.parametrize('change,expected', [
+    (None, None), ('missing', 'fx_confirmation_missing'),
+    ('generated_fingerprint', 'generated_fingerprint'),
+    ('exchange_rate_date', 'exchange_rate_date'),
+    ('cny_amount', 'exchange_rate_or_cny_amount'),
+    ('exchange_rate_evidence_type', 'evidence_authority'),
+])
+def test_shadow_foreign_fx_coverage_offline_matrix(currency, change, expected):
+    from src.maintenance.sqlite_migration import _evaluate_foreign_fx_confirmations_detailed, _foreign_fx_coverage
+    fields = dict(_build_clean_feishu_tables(include_pending_withdrawal=False)['cash_flow'][1]['fields'])
+    fields['currency'] = currency
+    fields['dedup_key'] = None
+    manual = ManualCashFlowFacts.require(RawCashFlowRecord(record_id='foreign_sample', raw_fields=fields, source='feishu'))
+    fields['dedup_key'] = manual.expected_dedup_key
+    raw = RawCashFlowRecord(record_id='foreign_sample', raw_fields=fields, source='feishu')
+    complete = CompletedCashFlowFacts.require(raw)
+    confirmation = {
+        'record_id': raw.record_id, 'confirmation_id': 'synthetic',
+        'generated_fingerprint': cash_flow_generated_fingerprint(complete),
+        'exchange_rate_date': complete.flow_date.isoformat(),
+        'exchange_rate': complete.exchange_rate, 'cny_amount': complete.cny_amount,
+        'exchange_rate_source': 'boc', 'exchange_rate_evidence_type': 'provider',
+    }
+    if change and change != 'missing':
+        confirmation[change] = 'wrong'
+    class Storage:
+        def get_raw_cash_flows(self, **kwargs):
+            return [raw]
+    class Store:
+        def latest_fx_confirmation(self, record_id):
+            return None if change == 'missing' else confirmation
+    detail = _evaluate_foreign_fx_confirmations_detailed(Storage(), Store())
+    coverage = _foreign_fx_coverage(detail, [])
+    assert coverage['covered'] is (change is None)
+    assert coverage['status'] == ('covered_valid' if change is None else 'unverified_invalid_confirmations')
+    if change:
+        invalid = coverage['invalid_reasons'][0]
+        assert invalid.get('mismatch_field', invalid['reason_code']) == expected
+
+
+@pytest.mark.parametrize('currency', [None, '', ' ', 'XYZ'])
+def test_shadow_fx_incomplete_currency_is_uncovered(currency):
+    from src.maintenance.sqlite_migration import _evaluate_foreign_fx_confirmations_detailed, _foreign_fx_coverage
+    class Storage:
+        def get_raw_cash_flows(self, **kwargs):
+            return [RawCashFlowRecord(record_id='incomplete', raw_fields={'currency': currency}, source='feishu')]
+    coverage = _foreign_fx_coverage(_evaluate_foreign_fx_confirmations_detailed(Storage(), None), [])
+    assert coverage['source_foreign_count'] == 1
+    assert coverage['incomplete_foreign_record_ids'] == ['incomplete']
+    assert coverage['covered'] is False
+
+
+def test_shadow_fx_zero_samples_are_explicitly_uncovered():
+    from src.maintenance.sqlite_migration import _evaluate_foreign_fx_confirmations_detailed, _foreign_fx_coverage
+    class Storage:
+        def get_raw_cash_flows(self, **kwargs):
+            return []
+    coverage = _foreign_fx_coverage(_evaluate_foreign_fx_confirmations_detailed(Storage(), None), [])
+    assert coverage['status'] == 'uncovered_zero_foreign_cash_flows'
+    assert coverage['covered'] is False
+
+@pytest.mark.parametrize('timestamp', [1765900000123, 1765900000123.0, '1765900000123', '2026/01/15', None])
+def test_migration_preserves_timestamp_type_and_shadow_source_hash(tmp_path, timestamp, monkeypatch):
+    monkeypatch.setenv("PM_CASH_FLOW_EFFECTS_CUTOVER_DATE", "2026-01-01")
+    tables = _build_clean_feishu_tables(include_pending_withdrawal=False)
+    for table in ('holdings', 'cash_flow', 'nav_history'):
+        for row in tables[table]:
+            row['fields']['updated_at'] = timestamp if table != 'holdings' else 1765900000123
+    storage = _make_storage(tables)
+    data_dir = tmp_path / 'data'
+    data_dir.mkdir()
+    effects = data_dir / 'cash_flow_effects.sqlite3'
+    operation = data_dir / 'pm_operation_state.sqlite3'
+    CashFlowEffectStore.initialize(cutover_date='2026-01-01', db_path=effects, data_dir=data_dir)
+    OperationStateStore(db_path=operation, data_dir=data_dir)
+    target = tmp_path / 'staging.sqlite3'
+    import_feishu_to_sqlite(target_path=target, feishu_storage=storage, dry_run=False, confirm=True,
+                            data_dir=data_dir, effects_db_path=effects)
+    sqlite_storage = SqliteStorage(db_path=target, data_dir=data_dir)
+    for raw in sqlite_storage.get_raw_cash_flows(require_complete=True):
+        assert raw.raw_fields['updated_at'] == timestamp
+        assert type(raw.raw_fields['updated_at']) is type(timestamp)
+    assert verify_l1_data_parity(sqlite_path=target, feishu_storage=storage)['ok']
+    shadow = run_shadow_workflow_parity(feishu_storage=storage, sqlite_path=target, effects_db_path=effects,
+                                       operation_db_path=operation, data_dir=data_dir, calendar=_offline_calendar())
+    assert shadow['effect_diffs'] == []
+    assert shadow['fx_diffs'] == []
+    store = CashFlowEffectStore(effects, data_dir=data_dir)
+    scans = []
+    for backend in (storage, sqlite_storage, sqlite_storage, storage):
+        scans.append(CashFlowEffectService(storage=backend, store=store, calendar=_offline_calendar()).scan(enqueue_receipts=False))
+    assert all(scan['changed'] == 0 for scan in scans[1:])
+    if type(timestamp) is int:
+        storage.client.tables['cash_flow'][0]['fields']['updated_at'] = timestamp + 1
+        changed = CashFlowEffectService(storage=storage, store=store, calendar=_offline_calendar()).scan(enqueue_receipts=False)
+        assert changed['changed'] == 1

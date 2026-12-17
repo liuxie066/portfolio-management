@@ -184,7 +184,7 @@ def test_sqlite_schema_tables_pragmas_permissions_and_indexes(tmp_path):
     # Independent readonly verification
     verified = verify_schema_readonly(storage.db_path)
     assert verified["ok"] is True
-    assert verified["schema_version"] == 1
+    assert verified["schema_version"] == 2
     assert verified["write_seq"] == 0
 
 
@@ -865,7 +865,7 @@ def test_config_doctor_sqlite_mode_validates_existing_and_corrupt_db(tmp_path, m
     res_post = config.validate_deploy_config()
     assert res_post["success"] is True
     assert res_post["sqlite_db_exists"] is True
-    assert res_post["sqlite_schema_version"] == 1
+    assert res_post["sqlite_schema_version"] == 2
     assert res_post["sqlite_write_seq"] == 0
 
     # Corrupt DB fails closed
@@ -1767,7 +1767,7 @@ def test_finding_17_snapshot_validates_raw_domain_before_rounding_and_preserves_
 
 
 def test_finding_26_feishu_holding_and_snapshot_cost_precision_consistency(tmp_path):
-    """Finding 26: Feishu holdings & snapshots use unified 2dp avg_cost before planning/proving; SQLite keeps 8dp."""
+    """Finding 26: Feishu holdings & snapshots preserve exact avg_cost before planning/proving."""
     from datetime import UTC, datetime
     from unittest.mock import MagicMock
     from src.app.holdings_nav_preflight_service import ValidatedHoldingsSnapshot
@@ -1804,7 +1804,7 @@ def test_finding_26_feishu_holding_and_snapshot_cost_precision_consistency(tmp_p
         )
     )
     assert created.avg_cost == 1.23
-    assert created.exact_avg_cost == Decimal("1.23")
+    assert created.exact_avg_cost == Decimal("1.2345")
     assert created.quantity == 10.0
 
     # Retrying/adding quantity on the existing row succeeds cleanly
@@ -1826,7 +1826,7 @@ def test_finding_26_feishu_holding_and_snapshot_cost_precision_consistency(tmp_p
     # apply_holding_patch with >2dp avg_cost projects to 2dp before writing & proving
     patched = feishu.apply_holding_patch(HoldingPatch.from_base(added, avg_cost=2.3456))
     assert patched.avg_cost == 2.35
-    assert patched.exact_avg_cost == Decimal("2.35")
+    assert patched.exact_avg_cost == Decimal("2.3456")
 
     # upsert_holdings_bulk create & replace with >2dp avg_cost succeed & prove readback
     bulk_create = feishu.upsert_holdings_bulk(
@@ -1846,7 +1846,7 @@ def test_finding_26_feishu_holding_and_snapshot_cost_precision_consistency(tmp_p
     )
     assert bulk_create["created"] == 1
     msft = feishu.get_holding_fresh("MSFT", "lx", "IBKR")
-    assert msft is not None and msft.avg_cost == 3.46 and msft.exact_avg_cost == Decimal("3.46")
+    assert msft is not None and msft.avg_cost == 3.46 and msft.exact_avg_cost == Decimal("3.4567")
 
     bulk_replace = feishu.upsert_holdings_bulk(
         [
@@ -1865,7 +1865,7 @@ def test_finding_26_feishu_holding_and_snapshot_cost_precision_consistency(tmp_p
     )
     assert bulk_replace["updated"] == 1
     msft2 = feishu.get_holding_fresh("MSFT", "lx", "IBKR")
-    assert msft2 is not None and msft2.avg_cost == 4.57 and msft2.exact_avg_cost == Decimal("4.57")
+    assert msft2 is not None and msft2.avg_cost == 4.57 and msft2.exact_avg_cost == Decimal("4.5678")
 
     # Direct pre-built unprojected HoldingTarget fails closed BEFORE any remote write
     count_before = len(client.list_records("holdings"))
@@ -1878,12 +1878,12 @@ def test_finding_26_feishu_holding_and_snapshot_cost_precision_consistency(tmp_p
             account="lx",
             broker="IBKR",
             quantity=1,
-            avg_cost=Decimal("1.2345"),
+            avg_cost=Decimal("123456789.12345671"),
             currency="USD",
         ),
         owned_fields={"asset_name", "asset_type", "quantity", "currency", "avg_cost"},
     )
-    with pytest.raises(ValueError, match="2-decimal persistence precision"):
+    with pytest.raises(ValueError, match="float wire representation"):
         feishu.replace_holding(unprojected_target)
     assert len(client.list_records("holdings")) == count_before
 
@@ -1975,8 +1975,8 @@ def test_finding_26_feishu_holding_and_snapshot_cost_precision_consistency(tmp_p
         normalized_valuation=normalized,
     )
     assert len(plan.desired) == 1
-    assert plan.desired[0].avg_cost == 1.23
-    assert plan.desired[0].exact_avg_cost == Decimal("1.23")
+    assert plan.desired[0].avg_cost == 1.2345
+    assert plan.desired[0].exact_avg_cost == Decimal("1.2345")
 
     authority = SnapshotWriteAuthority(
         account="lx",
@@ -1994,8 +1994,8 @@ def test_finding_26_feishu_holding_and_snapshot_cost_precision_consistency(tmp_p
 
     readback = snap_feishu.list_holding_snapshots_fresh(account="lx", as_of=as_of)
     assert len(readback) == 1
-    assert readback[0].avg_cost == 1.23
-    assert readback[0].exact_avg_cost == Decimal("1.23")
+    assert readback[0].avg_cost == 1.2345
+    assert readback[0].exact_avg_cost == Decimal("1.2345")
     assert snapshot_digest(readback) == plan.row_digest
 
     # Idempotent retry against the same bound plan MUST succeed with zero mutations
@@ -2029,9 +2029,9 @@ def test_finding_26_feishu_holding_and_snapshot_cost_precision_consistency(tmp_p
 
     # Direct unprojected apply_holding_snapshot_actions fails closed BEFORE writing
     snap_count_before = len(snap_client.list_records("holdings_snapshot"))
-    with pytest.raises(ValueError, match="2-decimal persistence precision"):
+    with pytest.raises(ValueError, match="float wire representation"):
         snap_feishu.apply_holding_snapshot_actions(
-            actions=SnapshotSetActions(creates=(unproj_snap,), updates=(), deletes=(), unchanged=0),
+            actions=SnapshotSetActions(creates=(unproj_snap.model_copy(update={"avg_cost": Decimal("123456789.12345671")}),), updates=(), deletes=(), unchanged=0),
             current=(),
             dry_run=False,
         )
@@ -2635,119 +2635,35 @@ def test_finding_36_holding_patch_and_target_replace_sync_exact_values_on_both_b
         )
 
 
-def test_finding_37_feishu_direct_holding_target_rejects_unprojected_avg_cost_before_write():
-    """Finding 37: Direct & payload-roundtripped HoldingTarget with >2dp avg_cost is rejected on Feishu with zero writes."""
-    from src.domain.holding_mutations import (
-        EMPTY_HOLDING_DIGEST,
-        HoldingIdentity,
-        HoldingMutationProofError,
-        HoldingTarget,
-        holding_state_digest,
-    )
-
+def test_finding_37_feishu_direct_target_float_wire_limit_and_remote_drift():
+    """Direct targets preserve precise costs and reject non-roundtrippable wire values."""
+    from src.domain.holding_mutations import HoldingTarget, HoldingMutationProofError
     client = _InMemoryFeishuClient()
-    feishu = FeishuStorage(client=client)
-
-    # 1. Direct create HoldingTarget with avg_cost=1.2345 (direct and after to_payload/from_payload) -> zero writes
-    direct_create = HoldingTarget(
-        identity=HoldingIdentity("AAPL", "lx", "IBKR"),
-        values={
-            "asset_name": "Apple",
-            "asset_type": "us_stock",
-            "quantity": 10,
-            "avg_cost": 1.2345,
-            "contract_multiplier": None,
-            "currency": "USD",
-            "asset_class": None,
-            "industry": None,
-            "tag": (),
-        },
-        owned_fields=frozenset({"asset_name", "asset_type", "quantity", "avg_cost", "currency"}),
-        base_record_id=None,
-        base_digest=EMPTY_HOLDING_DIGEST,
-    )
-    roundtripped_create = HoldingTarget.from_payload(direct_create.to_payload())
-
-    for candidate in (direct_create, roundtripped_create):
-        with pytest.raises(ValueError, match="exceeds 2-decimal persistence precision"):
-            feishu.replace_holding(candidate)
-        assert client.list_records("holdings") == []
-
-    # 2. Ordinary Holding input still projects avg_cost to 2dp (1.23) and succeeds
-    created = feishu.replace_holding(
-        Holding(
-            asset_id="AAPL",
-            asset_name="Apple",
-            asset_type=AssetType.US_STOCK,
-            account="lx",
-            broker="IBKR",
-            quantity=Decimal("10"),
-            avg_cost=Decimal("1.2345"),
-            currency="USD",
-        )
-    )
-    assert created.avg_cost == 1.23 and created.exact_avg_cost == Decimal("1.23")
-    assert len(client.list_records("holdings")) == 1
-
-    # 3. Direct update HoldingTarget with avg_cost=2.3456 (direct and after payload roundtrip) -> zero updates
-    fresh = feishu.get_holding_fresh("AAPL", account="lx", broker="IBKR")
-    direct_update = HoldingTarget(
-        identity=HoldingIdentity("AAPL", "lx", "IBKR"),
-        values={
-            "asset_name": "Apple",
-            "asset_type": "us_stock",
-            "quantity": 10,
-            "avg_cost": 2.3456,
-            "contract_multiplier": None,
-            "currency": "USD",
-            "asset_class": None,
-            "industry": None,
-            "tag": (),
-        },
-        owned_fields=frozenset({"avg_cost"}),
-        base_record_id=fresh.record_id,
-        base_digest=holding_state_digest(fresh),
-    )
-    roundtripped_update = HoldingTarget.from_payload(direct_update.to_payload())
-
-    for candidate in (direct_update, roundtripped_update):
-        with pytest.raises(ValueError, match="exceeds 2-decimal persistence precision"):
-            feishu.replace_holding(candidate)
-        still_fresh = feishu.get_holding_fresh("AAPL", account="lx", broker="IBKR")
-        assert still_fresh.avg_cost == 1.23 and still_fresh.exact_avg_cost == Decimal("1.23")
-
-    # 4. Real remote avg_cost drift still rejected with HoldingMutationProofError
-    projected_update = HoldingTarget(
-        identity=HoldingIdentity("AAPL", "lx", "IBKR"),
-        values={
-            "asset_name": "Apple",
-            "asset_type": "us_stock",
-            "quantity": 10,
-            "avg_cost": 2.35,
-            "contract_multiplier": None,
-            "currency": "USD",
-            "asset_class": None,
-            "industry": None,
-            "tag": (),
-        },
-        owned_fields=frozenset({"avg_cost"}),
-        base_record_id=fresh.record_id,
-        base_digest=holding_state_digest(fresh),
-    )
-    orig_update = client.update_record
-
-    def _drift_cost_update(table_name: str, record_id: str, fields: dict):
-        drifted = dict(fields)
-        if table_name == "holdings":
-            drifted["avg_cost"] = 9.99
-        return orig_update(table_name, record_id, drifted)
-
-    client.update_record = _drift_cost_update  # type: ignore[method-assign]
-    try:
-        with pytest.raises(HoldingMutationProofError):
-            feishu.replace_holding(projected_update)
-    finally:
-        client.update_record = orig_update  # type: ignore[method-assign]
+    storage = FeishuStorage(client=client)
+    holding = Holding(asset_id="AAPL", asset_name="Apple", asset_type=AssetType.US_STOCK,
+                      account="lx", broker="IBKR", quantity=Decimal("10"),
+                      avg_cost=Decimal("1.2345"), currency="USD")
+    target = HoldingTarget.from_holdings(base=None, target=holding,
+        owned_fields={"asset_name", "asset_type", "quantity", "currency", "avg_cost"})
+    created = storage.replace_holding(HoldingTarget.from_payload(target.to_payload()))
+    assert created.exact_avg_cost == Decimal("1.2345")
+    for base in (None, created):
+        desired = holding.model_copy(update={"asset_id": "NEW" if base is None else "AAPL", "avg_cost": Decimal("123456789.12345671")})
+        invalid = HoldingTarget.from_holdings(base=base, target=desired,
+            owned_fields={"asset_name", "asset_type", "quantity", "currency", "avg_cost"})
+        for candidate in (invalid, HoldingTarget.from_payload(invalid.to_payload())):
+            with pytest.raises(ValueError, match="float wire representation"):
+                storage.replace_holding(candidate)
+        assert len(client.list_records("holdings")) == 1
+        assert storage.get_holding_fresh("AAPL", "lx", "IBKR").exact_avg_cost == Decimal("1.2345")
+    precise_update = HoldingTarget.from_holdings(base=created,
+        target=created.model_copy(update={"avg_cost": Decimal("2.3456")}), owned_fields={"avg_cost"})
+    original = client.update_record
+    def drift(table, record_id, fields):
+        return original(table, record_id, {**fields, "avg_cost": 2.35})
+    client.update_record = drift
+    with pytest.raises(HoldingMutationProofError):
+        storage.replace_holding(precise_update)
 
 
 def test_finding_42_unauthorized_asset_type_cannot_bypass_mmf_precision(tmp_path):

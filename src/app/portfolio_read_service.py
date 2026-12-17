@@ -211,6 +211,9 @@ class PortfolioReadService:
         holdings_warnings: Optional[list[str]] = None,
         option_nav_date: Any = None,
         valuation_fx: Optional[Dict[str, Any]] = None,
+        calendar: Any = None,
+        option_close_now_utc: Any = None,
+        option_close_fetcher: Any = None,
     ) -> Dict[str, Any]:
         valuation_kwargs: Dict[str, Any] = {}
         if price_timeout_seconds is not None:
@@ -223,6 +226,9 @@ class PortfolioReadService:
             valuation_kwargs["option_nav_date"] = option_nav_date
         if valuation_fx is not None:
             valuation_kwargs["valuation_fx"] = valuation_fx
+        for key, value in {"calendar": calendar, "option_close_now_utc": option_close_now_utc, "option_close_fetcher": option_close_fetcher}.items():
+            if value is not None:
+                valuation_kwargs[key] = value
         valuation = self.portfolio.calculate_valuation(
             self.account,
             **valuation_kwargs,

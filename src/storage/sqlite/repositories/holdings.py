@@ -45,6 +45,10 @@ from src.models import (
 from src.time_utils import bj_now_naive, remaining_timeout
 
 from ..connection import (
+    _table_has_column,
+    encode_source_timestamp,
+    decode_source_timestamp,
+    sync_holding_source_timestamps,
     NumericDomainError,
     SqliteConnectionManager,
     canonical_decimal_text,
@@ -176,8 +180,8 @@ def _row_to_raw_holding_record(row: sqlite3.Row, *, fetched_at: datetime) -> Raw
         "asset_class": row["asset_class"],
         "industry": row["industry"],
         "tag": _parse_tag_json(row["tag_json"]),
-        "created_at": row["legacy_created_at"],
-        "updated_at": row["legacy_updated_at"],
+        "created_at": decode_source_timestamp(row, raw_col="legacy_created_at_raw_json", text_col="legacy_created_at"),
+        "updated_at": decode_source_timestamp(row, raw_col="legacy_updated_at_raw_json", text_col="legacy_updated_at"),
     }
     return RawHoldingRecord(
         record_id=str(row["record_id"]),
@@ -734,6 +738,8 @@ class SqliteHoldingsRepository:
                 else:
                     updates[field_name] = value
             updates["legacy_updated_at"] = now_legacy
+            if _table_has_column(conn, "holdings", "legacy_updated_at_raw_json"):
+                updates["legacy_updated_at_raw_json"] = encode_source_timestamp(now_legacy)[1]
             updates["updated_at_utc"] = now_utc
             set_clauses = [f"{col} = ?" for col in updates]
             set_clauses.append("row_version = row_version + 1")
@@ -791,6 +797,7 @@ class SqliteHoldingsRepository:
                     now_utc,
                 ),
             )
+            sync_holding_source_timestamps(conn, record_id, now_legacy, created=True)
         row = conn.execute("SELECT * FROM holdings WHERE record_id = ?", (record_id,)).fetchone()
         assert row is not None
         converted = _convert_raw_holdings(
@@ -1245,6 +1252,7 @@ class SqliteHoldingsRepository:
                 raise HoldingMutationConflictError(
                     f"holding concurrent update conflict for {holding.record_id}"
                 )
+            sync_holding_source_timestamps(conn, holding.record_id, now_legacy, created=False)
             bump_write_seq(conn)
             updated_row = conn.execute(
                 "SELECT * FROM holdings WHERE record_id = ?",
@@ -1305,6 +1313,8 @@ class SqliteHoldingsRepository:
                 updates["asset_class"] = _validate_asset_class(updates["asset_class"])
             updates["data_source"] = "repair"
             updates["legacy_updated_at"] = now_legacy
+            if _table_has_column(conn, "holdings", "legacy_updated_at_raw_json"):
+                updates["legacy_updated_at_raw_json"] = encode_source_timestamp(now_legacy)[1]
             updates["updated_at_utc"] = now_utc
             set_clauses = [f"{col} = ?" for col in updates]
             set_clauses.append("row_version = row_version + 1")
@@ -1538,6 +1548,7 @@ class SqliteHoldingsRepository:
                     now_utc,
                 ),
             )
+            sync_holding_source_timestamps(conn, resolved_record_id, now_legacy, created=True)
             created = _row_to_decimal_dict(
                 conn.execute("SELECT * FROM holdings WHERE record_id = ?", (resolved_record_id,)).fetchone()
             )
@@ -1665,6 +1676,8 @@ class SqliteHoldingsRepository:
             now_utc = utc_now_iso()
             now_legacy = format_holding_date(bj_now_naive())
             updates["legacy_updated_at"] = now_legacy
+            if _table_has_column(conn, "holdings", "legacy_updated_at_raw_json"):
+                updates["legacy_updated_at_raw_json"] = encode_source_timestamp(now_legacy)[1]
             updates["updated_at_utc"] = now_utc
             set_clauses = [f"{col} = ?" for col in updates]
             set_clauses.append("row_version = row_version + 1")
@@ -1880,6 +1893,7 @@ class SqliteHoldingsRepository:
                         raise HoldingMutationConflictError(
                             f"cash effect concurrent update conflict for {expected_rid}"
                         )
+                    sync_holding_source_timestamps(conn, expected_rid, now_legacy, created=False)
                     applied_summary.append({
                         "account": account,
                         "broker": broker,
@@ -1922,6 +1936,7 @@ class SqliteHoldingsRepository:
                             now_utc,
                         ),
                     )
+                    sync_holding_source_timestamps(conn, new_rid, now_legacy, created=True)
                     applied_summary.append({
                         "account": account,
                         "broker": broker,

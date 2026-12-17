@@ -15,6 +15,7 @@ from .schema import (
     SCHEMA_TABLES,
     SCHEMA_VERSION,
     V1_SCHEMA_DDL,
+    V2_SCHEMA_MIGRATION_DDL,
     snapshot_sqlite_schema,
     verify_sqlite_schema_matches,
 )
@@ -62,6 +63,7 @@ MIGRATIONS: tuple[SqliteMigration, ...] = (
         description="Initial 12-table portfolio SQLite primary schema",
         sql=V1_SCHEMA_DDL,
     ),
+    SqliteMigration(2, "0002_lossless_source_timestamps", "Lossless source audit timestamps", V2_SCHEMA_MIGRATION_DDL),
 )
 
 
@@ -99,6 +101,19 @@ def get_meta(conn: sqlite3.Connection, key: str) -> str | None:
     return str(row["value"]) if row is not None else None
 
 
+def _read_schema_version(conn: sqlite3.Connection) -> int:
+    """Keep damaged metadata within the schema verifier's RuntimeError contract."""
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'db_meta'"
+    ).fetchone() is None:
+        raise RuntimeError("SQLite database is missing required db_meta table")
+    try:
+        raw_version = get_meta(conn, "schema_version")
+        return int(raw_version)
+    except (sqlite3.DatabaseError, TypeError, ValueError) as exc:
+        raise RuntimeError("SQLite database has invalid db_meta.schema_version") from exc
+
+
 def get_write_seq(conn: sqlite3.Connection) -> int:
     raw = get_meta(conn, "write_seq")
     if raw is None:
@@ -112,21 +127,23 @@ def get_write_seq(conn: sqlite3.Connection) -> int:
     return seq
 
 
-@lru_cache(maxsize=1)
-def _expected_portfolio_schema_spec() -> dict[str, Any]:
+@lru_cache(maxsize=None)
+def _expected_portfolio_schema_spec(target_version: int = SCHEMA_VERSION) -> dict[str, Any]:
     ref_conn = sqlite3.connect(":memory:")
     ref_conn.row_factory = sqlite3.Row
     try:
-        for statement in _split_ddl_statements(V1_SCHEMA_DDL):
-            ref_conn.execute(statement)
+        for migration in MIGRATIONS:
+            if migration.version <= target_version:
+                for statement in _split_ddl_statements(migration.sql):
+                    ref_conn.execute(statement)
         return snapshot_sqlite_schema(ref_conn)
     finally:
         ref_conn.close()
 
 
-def _verify_portfolio_objects_and_meta(conn: sqlite3.Connection, label: str) -> tuple[int, str]:
+def _verify_portfolio_objects_and_meta(conn: sqlite3.Connection, label: str, target_version: int = SCHEMA_VERSION) -> tuple[int, str]:
     """Verify all required portfolio tables, columns, affinities/constraints/defaults, indexes, predicates, and db_meta entries."""
-    expected = _expected_portfolio_schema_spec()
+    expected = _expected_portfolio_schema_spec(target_version)
     actual = snapshot_sqlite_schema(conn)
     verify_sqlite_schema_matches(
         actual,
@@ -146,10 +163,10 @@ def _verify_portfolio_objects_and_meta(conn: sqlite3.Connection, label: str) -> 
         raise RuntimeError(
             f"SQLite database {label} is missing required db_meta keys: {missing_meta}"
         )
-    if meta["schema_version"] != str(SCHEMA_VERSION):
+    if meta["schema_version"] != str(target_version):
         raise RuntimeError(
             f"SQLite database {label} db_meta.schema_version mismatch: "
-            f"expected={SCHEMA_VERSION}, actual={meta['schema_version']!r}"
+            f"expected={target_version}, actual={meta['schema_version']!r}"
         )
     write_seq = get_write_seq(conn)
     database_id = meta["database_id"].strip()
@@ -210,6 +227,14 @@ def apply_migrations(conn_manager: SqliteConnectionManager) -> dict[str, Any]:
                 f"max supported={SCHEMA_VERSION}"
             )
 
+        if sorted(existing_by_version) != list(range(1, max(existing_by_version, default=0) + 1)):
+            raise RuntimeError("SQLite schema migration versions must form a continuous prefix")
+
+        if existing_by_version:
+            existing_version = max(existing_by_version)
+            if _read_schema_version(conn) != existing_version:
+                raise RuntimeError("SQLite db_meta.schema_version mismatch with migration history")
+
         for migration in MIGRATIONS:
             existing = existing_by_version.get(migration.version)
             if existing is not None:
@@ -245,6 +270,9 @@ def apply_migrations(conn_manager: SqliteConnectionManager) -> dict[str, Any]:
             _set_meta_if_absent(conn, "write_seq", "0", now_utc)
             _set_meta_if_absent(conn, "database_id", uuid.uuid4().hex, now_utc)
             _set_meta_if_absent(conn, "created_at_utc", now_utc, now_utc)
+
+        if applied_now and 1 not in applied_now:
+            conn.execute("UPDATE db_meta SET value = ?, updated_at_utc = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION), now_utc))
 
         write_seq, database_id = _verify_portfolio_objects_and_meta(
             conn,
@@ -288,7 +316,10 @@ def verify_schema_readonly(db_path: Path | str) -> dict[str, Any]:
             raise RuntimeError(
                 f"SQLite foreign_key_check failed for {resolved}: {len(fk_rows)} violation(s)"
             )
-        write_seq, database_id = _verify_portfolio_objects_and_meta(conn, str(resolved))
+        db_version = _read_schema_version(conn)
+        if not 1 <= db_version <= SCHEMA_VERSION:
+            raise RuntimeError(f"Unsupported SQLite schema version {db_version}")
+        write_seq, database_id = _verify_portfolio_objects_and_meta(conn, str(resolved), db_version)
         applied = conn.execute(
             "SELECT version, migration_id, checksum FROM schema_migrations ORDER BY version ASC"
         ).fetchall()
@@ -296,7 +327,11 @@ def verify_schema_readonly(db_path: Path | str) -> dict[str, Any]:
             int(row["version"]): (str(row["migration_id"]), str(row["checksum"]))
             for row in applied
         }
+        if set(applied_map) != set(range(1, db_version + 1)):
+            raise RuntimeError("SQLite schema migration versions must form a continuous prefix")
         for migration in MIGRATIONS:
+            if migration.version > db_version:
+                continue
             recorded = applied_map.get(migration.version)
             if recorded != (migration.migration_id, migration.checksum):
                 raise RuntimeError(
@@ -312,7 +347,7 @@ def verify_schema_readonly(db_path: Path | str) -> dict[str, Any]:
             "db_path": str(resolved),
             "integrity_check": "ok",
             "foreign_key_check": "ok",
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": db_version,
             "write_seq": write_seq,
             "database_id": database_id,
         }

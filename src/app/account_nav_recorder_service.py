@@ -85,6 +85,53 @@ def _cash_flow_refusal_result(
     }
 
 
+def _nav_error_category(error: Any) -> tuple[str, Optional[str]]:
+    """Map internal text to a fixed diagnostic vocabulary; never return input text."""
+    if isinstance(error, CashFlowDatasetRefusal):
+        return "cash_flow_dataset_blocked", None
+    text = str(error)
+    market = None
+    if "option market" in text or "option close" in text:
+        import re
+        match = re.search(r"(?:closed:|unavailable:|session:) (US|HK)(?: |$)", text)
+        market = match.group(1) if match else None
+    for marker, category in (
+        ("option market session has not closed", "option_market_session_not_closed"),
+        ("option market calendar unavailable", "option_calendar_unavailable"),
+        ("no recent option market session", "option_calendar_unavailable"),
+        ("stale option FX", "option_fx_stale"),
+        ("期权收盘价获取失败", "option_close_unavailable"),
+        ("option close", "option_close_unavailable"),
+        ("missing snapshot price", "missing_snapshot_price"),
+        ("holding snapshot price fields are required", "missing_snapshot_price"),
+        ("unpriced", "missing_snapshot_price"),
+        ("价格缺失", "missing_snapshot_price"),
+        ("holdings preflight", "holdings_preflight_failed"),
+    ):
+        if marker in text:
+            return category, market
+    return "unexpected_error", None
+
+
+def _nav_failure_detail(error: Exception, snapshot: Any) -> Dict[str, Any]:
+    final_category, final_market = _nav_error_category(error)
+    first_category, first_market = final_category, final_market
+    normalized = snapshot.get("normalized_valuation") if isinstance(snapshot, dict) else None
+    valuation = snapshot.get("valuation") if isinstance(snapshot, dict) else None
+    for warning in getattr(valuation, "warnings", None) or []:
+        category, market = _nav_error_category(warning)
+        if category != "unexpected_error":
+            first_category, first_market = category, market
+            break
+    return {
+        "exception_type": type(error).__name__,
+        "first_error_category": first_category,
+        "first_error_market": first_market,
+        "missing_price_count": sum(1 for row in normalized.rows if not row.is_priced) if normalized is not None else None,
+        "final_error_category": final_category,
+    }
+
+
 class AccountNavRecorderService:
     """Sync account cash inputs, build one valuation snapshot, and record NAV."""
 
@@ -97,10 +144,16 @@ class AccountNavRecorderService:
         read_service: Any,
         holdings_preflight: Any = None,
         valuation_evidence_store: Any = None,
+        calendar: Any = None,
+        option_close_now_utc: Any = None,
+        option_close_fetcher: Any = None,
     ):
         self.account = account
         self.storage = storage
         self.portfolio = portfolio
+        self.option_close_now_utc = option_close_now_utc
+        self.option_close_fetcher = option_close_fetcher
+        self.calendar = calendar
         self.read_service = read_service
         self.holdings_preflight = holdings_preflight
         self.valuation_evidence_store = valuation_evidence_store
@@ -130,6 +183,9 @@ class AccountNavRecorderService:
         nav_write_context: Optional[NavWriteContext] = None,
         run_quote_pool: Any = None,
         valuation_ref: Optional[str] = None,
+        calendar: Any = None,
+        option_close_now_utc: Any = None,
+        option_close_fetcher: Any = None,
     ) -> Dict[str, Any]:
         from src.app import FutuBalanceSyncService
         from src.run_id import new_run_id
@@ -169,6 +225,7 @@ class AccountNavRecorderService:
         cash_flow_dataset = None
         loaded_evidence = None
         captured_evidence = None
+        stage = "futu_sync"
         try:
             futu_sync_result = None
             project_futu_dry_run = False
@@ -190,6 +247,7 @@ class AccountNavRecorderService:
                     return _set_run_id(futu_sync_result, resolved_run_id)
                 project_futu_dry_run = bool(resolved_sync_futu_dry_run)
 
+            stage = "holdings_preflight"
             if self.holdings_preflight is not None:
                 if snapshot is not None and valuation_ref is None:
                     raise ValueError(
@@ -222,10 +280,19 @@ class AccountNavRecorderService:
                             "confirm": confirm,
                             "futu_sync_result": futu_sync_result,
                             "holdings_preflight": public_preflight,
+                            "stage": "holdings_preflight",
+                            "failure": {
+                                "exception_type": None,
+                                "first_error_category": "holdings_preflight_failed",
+                                "first_error_market": None,
+                                "missing_price_count": None,
+                                "final_error_category": "holdings_preflight_failed",
+                            },
                         }
                     )
                     return failure
 
+            stage = "valuation_replay"
             if valuation_ref is not None:
                 if snapshot is not None:
                     raise ValueError("NAV valuation replay does not accept caller snapshot")
@@ -269,8 +336,16 @@ class AccountNavRecorderService:
                 )
                 snapshot_ms = _now_ms() - t_snapshot
             elif snapshot is None:
+                stage = "valuation_snapshot"
                 t_snapshot = _now_ms()
                 snapshot_kwargs = {"price_timeout_seconds": price_timeout}
+                for key, value in {
+                    "calendar": calendar if calendar is not None else self.calendar,
+                    "option_close_now_utc": option_close_now_utc if option_close_now_utc is not None else self.option_close_now_utc,
+                    "option_close_fetcher": option_close_fetcher if option_close_fetcher is not None else self.option_close_fetcher,
+                }.items():
+                    if value is not None:
+                        snapshot_kwargs[key] = value
                 if run_quote_pool is not None:
                     snapshot_kwargs["run_quote_pool"] = run_quote_pool
                 if holdings_preflight_result is not None:
@@ -298,6 +373,7 @@ class AccountNavRecorderService:
             else:
                 snapshot_ms = 0
             snapshot["run_id"] = resolved_run_id
+            stage = "cash_flow_dataset"
             cash_flow_dataset = self.portfolio.build_cash_flow_dataset(
                 account=self.account,
                 nav_date=today,
@@ -383,6 +459,7 @@ class AccountNavRecorderService:
                     normalized_valuation=normalized_valuation,
                     preparation="futu_scheduled_capture",
                 ))
+            stage = "snapshot_authority"
             snapshot_write_authority = SnapshotWriteAuthority(
                 account=self.account,
                 as_of=today.isoformat(),
@@ -395,6 +472,7 @@ class AccountNavRecorderService:
                 ),
             )
 
+            stage = "record_nav"
             t_record_nav = _now_ms()
             nav_record = self.portfolio.record_nav(
                 self.account,
@@ -486,6 +564,9 @@ class AccountNavRecorderService:
                 dry_run=dry_run,
                 confirm=confirm,
             )
+            failure["stage"] = stage
+            failure["status"] = "failed"
+            failure["failure"].update(_nav_failure_detail(exc, snapshot))
             public_preflight = _public_holdings_preflight(
                 holdings_preflight_result
             )
@@ -544,6 +625,8 @@ class AccountNavRecorderService:
             return failure
         except Exception as e:
             failure = {
+                "stage": stage,
+                "failure": _nav_failure_detail(e, snapshot),
                 "success": False,
                 "error": str(e),
                 **({"valuation_ref": captured_evidence["valuation_ref"]} if captured_evidence else {}),
