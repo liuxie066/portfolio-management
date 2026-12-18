@@ -992,7 +992,9 @@ def test_finding06_cli_full_parity_check_preserves_feishu_storage_through_l1_sha
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    nav_scope_config,
 ):
+    nav_scope_config(['lx', 'hb'])
     """Finding 06: both CLIs must resolve FeishuStorage once and pass it through L1, shadow, and L2."""
     from scripts import migrate_feishu_to_sqlite as standalone_cli
     from scripts import pm as pm_cli
@@ -1780,3 +1782,8 @@ def test_combined_t6_futu_options_typed_timestamps_fx_and_recovery(tmp_path, mon
     restored = tmp_path / 'empty_restored'
     restore_consistent_recovery(from_dir=bundle, target_data_dir=restored, verify_only=False, confirm=True)
     assert check(restored / 'portfolio.sqlite3', restored) == first
+
+
+@pytest.fixture(autouse=True)
+def _custom_deployment_nav_scope(nav_scope_config):
+    nav_scope_config(['lx', 'hb', 'sy'])

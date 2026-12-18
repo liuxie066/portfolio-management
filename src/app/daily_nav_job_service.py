@@ -6,6 +6,7 @@ from typing import Any, Callable, Dict, Optional
 
 from src.app.account_service import AccountService, normalize_accounts
 from src.app.business_calendar_service import BusinessCalendarService
+from src.app.nav_account_scope import nav_accounts, resolve_nav_accounts
 from src.app.nav_finality import NavWriteContext, evaluate_nav_finality
 from src.app.run_quote_pool import RunQuotePool
 
@@ -107,6 +108,7 @@ class DailyNavJobService:
         *,
         include_disabled_accounts: bool = False,
     ) -> Dict[str, Any]:
+        allowed = resolve_nav_accounts(accounts, account=account)
         raw_accounts = accounts if accounts is not None else account
         target_accounts = normalize_accounts(raw_accounts)
         if target_accounts is not None:
@@ -124,7 +126,7 @@ class DailyNavJobService:
             return discovery
         return {
             "success": True,
-            "accounts": discovery.get("accounts") or [],
+            "accounts": [a for a in (discovery.get("accounts") or []) if a in allowed],
             "source": "holdings",
             "discovery": discovery,
             **(
@@ -373,6 +375,7 @@ class DailyNavJobService:
     ) -> Dict[str, Any]:
         from src.run_id import new_run_id
 
+        resolve_nav_accounts(accounts, account=account)
         resolved_nav_date = (
             _coerce_date(nav_date)
             if nav_date is not None and str(nav_date) != "auto"
@@ -480,6 +483,8 @@ class DailyNavJobService:
                 "confirm": confirm,
                 "calendar": calendar_info,
                 "account_source": account_result.get("source"),
+                "configured_accounts": nav_accounts(),
+                "complete_account_scope": set(target_accounts) == set(nav_accounts()),
                 "accounts": [],
                 "items": [],
                 "summary": {"skipped_no_accounts": 1},
@@ -590,6 +595,8 @@ class DailyNavJobService:
             "confirm": confirm,
             "calendar": calendar_info,
             "account_source": account_result.get("source"),
+            "configured_accounts": nav_accounts(),
+            "complete_account_scope": set(target_accounts) == set(nav_accounts()),
             "accounts": target_accounts,
             "items": items,
             "summary": summary,

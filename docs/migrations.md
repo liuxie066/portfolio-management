@@ -206,6 +206,47 @@ linux_agent_pm storage import-feishu --target "${PM_MIGRATION_DIR}/portfolio-sta
 
 ### Phase 2: Isolated L1 + Shadow Scan + L2 13-Route OM HTTP Parity
 
+Business parity uses `nav.accounts` (default `lx,sy`) when `--accounts` is
+omitted. Explicit selections must be a nonempty subset; HB is rejected under the
+default scope before storage/provider access. Both CLI entry points and direct
+shadow/L2 calls use this policy. Shadow scanners run per selected account,
+compare whole relevant historical chains, and scope foreign/current/historical FX
+checks to those accounts. A complete raw identity read first distinguishes a
+true deletion from a move. Each parity scanner then receives only its current or
+previously owned relevant identities, so its source count and source digest
+exclude unrelated HB changes. Pending moves between selected accounts retain the
+record identity and whole history. Pending moves into/out of the business scope
+are refused as `SHADOW_ACCOUNT_BOUNDARY_CHANGE`, with the affected selected
+accounts identified; resolve such migrations separately before acceptance. They
+are never treated as deletions or used to compute HB scheduled state or HB NAV.
+Already settled historical cross-account chains remain fully verified. Ordinary
+(non-parity) scanner input and digest semantics are unchanged.
+HTTP account discovery, valuation and both NAV scenarios use the selected scope,
+including routes without an account argument. Unassigned holdings still retain
+the existing global orphan protection. All 13 route groups / 25 cases, diagnostics
+and nine NAV metrics plus snapshot digest remain checked. Each metric must
+convert to a finite canonical number (zero remains valid); conversion failures
+and non-finite values fail the gate even when both backends return the same bad
+value. The snapshot digest must be a nonblank string; an invalid supplied digest
+cannot be hidden by a valid lower-priority fallback.
+
+Selected-account FX business counts are separate from the global historical
+confirmation row-count invariant: both isolated copies independently retain the
+common seed's full `COUNT(*)`, including historical accounts. A change in either
+copy fails shadow parity without evaluating HB foreign-currency business facts.
+
+Full import, L1, integrity checks, consistent backup and empty-directory restore
+retain **all** history, including HB. `coverage.complete_business_parity` identifies
+all configured business accounts; a single-account run is a `partial_diagnostic`.
+`coverage.complete_cutover_parity` additionally requires full storage account
+coverage. A business shadow whose scope excludes historical stored accounts is
+bound as partial and rejected by the full-storage cutover verifier
+(`SCOPED_SHADOW_NOT_CUTOVER_READY`). A successful two-account run is therefore not
+permission or sufficient evidence to switch the complete database. Where the
+source retains HB, the cutover examples below require separate full-storage
+acceptance; do not re-enable HB settlement or widen the business scope to bypass
+that boundary.
+
 Each `verify_l2_parity` run freezes option-close requests alongside quotes, FX,
 calendar and clock for both HTTP valuation and daily NAV scenarios, across both
 backends. Historical results are reused only for the same contract, fact date,
@@ -230,7 +271,7 @@ retrying requires a new `--shadow-effects-out` path):
 ```bash
 linux_agent_pm storage parity-check \
   --sqlite "${PM_MIGRATION_DIR}/portfolio-staging-initial.sqlite3" \
-  --accounts lx,hb,sy \
+  --accounts lx,sy \
   --as-of-month YYYY-MM \
   --existing-nav-date <EXISTING_YYYY-MM-DD> \
   --nav-date <CALCULABLE_YYYY-MM-DD> \
@@ -283,7 +324,7 @@ linux_agent_pm storage import-feishu \
 
 linux_agent_pm storage parity-check \
   --sqlite "${PM_MIGRATION_DIR}/portfolio-staging-final.sqlite3" \
-  --accounts lx,hb,sy \
+  --accounts lx,sy \
   --as-of-month YYYY-MM \
   --existing-nav-date <EXISTING_YYYY-MM-DD> \
   --nav-date <CALCULABLE_YYYY-MM-DD> \
@@ -343,7 +384,7 @@ linux_agent_pm storage cutover-baseline \
   --out "${PM_MIGRATION_DIR}/cutover_baseline.json" \
   --quiesce-mode maintenance \
   --shadow-effects-db "${PM_MIGRATION_DIR}/shadow-effects-final.sqlite3" \
-  --rehearsal-accounts lx,hb,sy \
+  --rehearsal-accounts lx,sy \
   --rehearsal-nav-date <CALCULABLE_YYYY-MM-DD> \
   --json
 ```

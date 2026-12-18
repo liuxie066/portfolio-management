@@ -32,6 +32,7 @@
 - **写入权限**：默认 dry-run；常规财务写入口（CLI 与 Lynx `/api/lynx/v1/*` 写路由）要求显式 `dry_run=false, confirm=true`，未确认时三库及审计/补偿日志严格零写；默认不覆盖同日 NAV。
   CASH Effects 另需绑定当前事实的 preview hash 和独立确认；scanner 只发现，
   富途余额由账户同步自动更新，托管账户允许以标准名称 `"富途"` 登记外部出入金进入凭证确认流（`CNY-CASH` 严格零增量）。详情以 [Cash Flow 操作手册](cash-flow-effects-runbook.md) 为准。
+- **结算范围**：`nav.accounts` 统一约束每日 NAV 与业务影子对账，默认仅 `lx`、`sy`。HB 退出这些业务流程，历史存储、查询和独立维护仍保留；自定义部署可显式配置其账户。账户子集诊断不代表完整业务范围通过，业务范围通过也不代表全库切换通过。
 - **净值可信度**：使用北京日期语义和 CN/HK/US 交易日历；任一市场开市即具有该日
   候选资格，全休市默认跳过，仅显式 `--force-non-business-day` 可覆盖；日历不可用
   时阻断。重复、待补齐字段及未解决 effects 阻断正式写入；

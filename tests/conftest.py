@@ -32,3 +32,16 @@ def sample_date():
 def sample_datetime():
     """示例日期时间"""
     return datetime(2025, 3, 14, 10, 30, 0)
+
+
+@pytest.fixture
+def nav_scope_config(monkeypatch):
+    """Declare a custom deployment's NAV scope without changing production defaults."""
+    from src import config
+
+    original = config.get
+
+    def configure(accounts):
+        monkeypatch.setattr(config, 'get', lambda key, default=None:
+                            list(accounts) if key == 'nav.accounts' else original(key, default))
+    return configure

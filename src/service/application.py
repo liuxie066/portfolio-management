@@ -1211,7 +1211,9 @@ class PortfolioService:
     def run_daily_nav_job(self, **kwargs: Any) -> Dict[str, Any]:
         """Execute the NAV task without the HTTP/CLI receipt workflow."""
         from src.app import DailyNavJobService
+        from src.app.nav_account_scope import resolve_nav_accounts
 
+        resolve_nav_accounts(kwargs.get("accounts"), account=kwargs.get("account"))
         return DailyNavJobService(
             storage=self.storage,
             portfolio=self.portfolio,
@@ -1238,6 +1240,13 @@ class PortfolioService:
         run_id: Optional[str] = None,
         valuation_ref: Optional[str] = None,
     ) -> Dict[str, Any]:
+        from src.app.nav_account_scope import resolve_nav_accounts
+
+        try:
+            resolve_nav_accounts(accounts, account=account)
+        except ValueError as exc:
+            return {"success": False, "status": "invalid_account_scope",
+                    "error_code": "NAV_ACCOUNT_SCOPE_REJECTED", "error": str(exc), "items": []}
         from src.app.business_calendar_service import BusinessCalendarService
         from src.app.nav_history_receipt_service import NavHistoryReceiptService
         from src.app.nav_receipt_outbox_service import (

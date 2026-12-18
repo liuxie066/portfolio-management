@@ -22,6 +22,8 @@ notifications:
     enabled: true
 
 nav:
+  # Business daily-job/parity scope; does not delete or hide historical accounts.
+  accounts: [lx, sy]
   disable_runtime_validation: false
 
 service:

@@ -39,7 +39,7 @@ def _parse_csv_accounts(raw: Optional[str]) -> Optional[list[str]]:
     if raw is None:
         return None
     items = [part.strip().lower() for part in str(raw).split(",") if part.strip()]
-    return items or None
+    return items
 
 
 def _dump(payload: Any, as_json: bool) -> None:
@@ -196,7 +196,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_parity = sub.add_parser("parity-check", help="Phase 2: L1 static + shadow scan + L2 13-route OM HTTP parity")
     p_parity.add_argument("--sqlite", required=True, help="path to staged SQLite database")
-    p_parity.add_argument("--accounts", default=None, help="comma-separated account slugs (e.g. lx,hb,sy)")
+    p_parity.add_argument("--accounts", default=None, help="comma-separated nav.accounts subset (default: configured NAV scope)")
     p_parity.add_argument("--as-of-month", default=None, help="YYYY-MM month for capital-facts parity")
     p_parity.add_argument("--from-export-dir", default=None, help="static export directory (L1-only comparison)")
     p_parity.add_argument("--data-dir", default=None, help="local PM data directory")

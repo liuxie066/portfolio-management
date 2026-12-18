@@ -36,7 +36,7 @@ if [[ "$MODE" == "sqlite-backup" ]]; then
 fi
 
 if [[ "$MODE" == "morning-resume" ]]; then
-  exec "$PM_BIN" daily-job --accounts lx,hb,sy --write --confirm --json --no-service
+  exec "$PM_BIN" daily-job --accounts lx,sy --write --confirm --json --no-service
 fi
 
 sync_failed=0
@@ -50,5 +50,5 @@ if [[ "$sync_failed" -ne 0 ]]; then
 fi
 
 if [[ "$MODE" == "morning" ]]; then
-  exec "$PM_BIN" daily-job --accounts lx,hb,sy --write --confirm --json --no-service
+  exec "$PM_BIN" daily-job --accounts lx,sy --write --confirm --json --no-service
 fi

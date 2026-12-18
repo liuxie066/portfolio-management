@@ -99,3 +99,13 @@ export PM_REPORTS_DIR="$HOME/.portfolio-management/reports"
 ```
 
 - Keep `com.liuxie.portfolio-management.events` unloaded on SQLite (`pm events listen` is rejected with `FEISHU_BACKEND_REQUIRED`). Set `service.backup_quiesce.enabled: true` before loading `com.liuxie.portfolio-management.sqlite-backup` so scheduled online backups coordinate cleanly with the local API and `host-quiesce.lock`.
+
+### Scheduled NAV scope
+
+The shared `scripts/portfolio_scheduled_job.sh` morning and morning-resume paths
+settle only `lx,sy`. Normal morning still syncs both Futu accounts and blocks the
+whole NAV group if either sync fails; resume uses already confirmed captures.
+`nav.accounts` defaults to `[lx, sy]` without a runtime config migration. HB history
+is retained and queryable. Custom deployments must explicitly configure their
+business account scope. This code change does not modify installed schedules or
+activate a new release; those require a separately authorized upgrade.
