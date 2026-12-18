@@ -206,6 +206,17 @@ linux_agent_pm storage import-feishu --target "${PM_MIGRATION_DIR}/portfolio-sta
 
 ### Phase 2: Isolated L1 + Shadow Scan + L2 13-Route OM HTTP Parity
 
+Each `verify_l2_parity` run freezes option-close requests alongside quotes, FX,
+calendar and clock for both HTTP valuation and daily NAV scenarios, across both
+backends. Historical results are reused only for the same contract, fact date,
+exact-code requirement and equivalent extra request conditions. Missing results
+and request failures remain failures within that run; the original request
+replays its first error even if an overlapping request subsequently succeeds.
+Batch errors are not attributed to individual contracts; unrelated requests remain
+independent. The cache is discarded after the run. Market-session, FX and price
+validation still apply, and ordinary live valuation keeps its default behavior.
+
+
 Full parity requires two distinct trading dates for L2 dual-scenario `daily-job`
 verification (omitting either fails closed with `MISSING_NAV_SCENARIO_DATES`, and
 retrying requires a new `--shadow-effects-out` path):

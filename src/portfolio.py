@@ -37,7 +37,9 @@ class PortfolioManager:
     NAV_QUANT = Decimal('0.000001')
     WEIGHT_QUANT = Decimal('0.000001')
 
-    def __init__(self, storage: Any, price_fetcher: Optional[PriceFetcher] = _DEFAULT_PRICE_FETCHER):
+    def __init__(self, storage: Any, price_fetcher: Optional[PriceFetcher] = _DEFAULT_PRICE_FETCHER, *,
+                 option_calendar: Any = None, option_close_now_utc: Any = None,
+                 option_close_fetcher: Any = None):
         self.storage = storage
         self.price_fetcher = PriceFetcher(storage=storage) if price_fetcher is _DEFAULT_PRICE_FETCHER else price_fetcher
         self.asset_name_service = AssetNameService(manager=self)
@@ -45,7 +47,11 @@ class PortfolioManager:
         self.cash_service = CashService(storage=storage)
         self.cash_flow_summary_service = CashFlowSummaryService(storage=storage)
         self.trade_service = TradeService(manager=self, storage=storage)
-        self.valuation_service = ValuationService(manager=self, storage=storage, price_fetcher=self.price_fetcher)
+        self.valuation_service = ValuationService(
+            manager=self, storage=storage, price_fetcher=self.price_fetcher,
+            option_calendar=option_calendar, option_close_now_utc=option_close_now_utc,
+            option_close_fetcher=option_close_fetcher,
+        )
         self.snapshot_service = SnapshotService(storage=storage)
         self.nav_record_service = NavRecordService(manager=self, storage=storage)
         self.nav_summary_printer = NavSummaryPrinter()
