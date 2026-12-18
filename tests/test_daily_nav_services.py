@@ -1866,3 +1866,8 @@ def test_daily_nav_job_never_writes_futu_sync_during_dry_run():
 
     assert result["success"] is True
     assert calls[0]["sync_futu_dry_run"] is True
+
+
+@pytest.fixture(autouse=True)
+def _custom_deployment_nav_scope(nav_scope_config):
+    nav_scope_config(['lx', 'sy', 'alice', 'bob', 'zero', 'missing', 'manual', 'mismatch', 'unknown-writer', 'writer-mismatch', 'bad-time', 'missing-time'])

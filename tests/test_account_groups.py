@@ -116,7 +116,8 @@ def test_account_crud_slug_archive_confirm_and_sync_mode_derivation(tmp_path):
     assert archived["status"] == "archived"
 
 
-def test_account_status_nav_scheduling_and_om_v1_discovery_isolation(tmp_path):
+def test_account_status_nav_scheduling_and_om_v1_discovery_isolation(tmp_path, nav_scope_config):
+    nav_scope_config(['active_acc', 'disabled_acc', 'archived_acc'])
     storage = _make_storage(tmp_path)
     svc = AccountGroupService(storage=storage, futu_profiles={})
 

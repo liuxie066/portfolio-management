@@ -1690,6 +1690,15 @@ def cmd_daily(args):
 
 
 def cmd_daily_job(args):
+    from src.app.nav_account_scope import resolve_nav_accounts
+
+    try:
+        resolve_nav_accounts(getattr(args, "accounts", None), account=getattr(args, "account", None))
+    except ValueError as exc:
+        result = {"success": False, "status": "invalid_account_scope",
+                  "error_code": "NAV_ACCOUNT_SCOPE_REJECTED", "error": str(exc), "items": []}
+        _dump(result, bool(args.json))
+        return result
     if not bool(args.dry_run) and not bool(args.confirm):
         raise SystemExit("daily-job write requires --confirm. Re-run without --write for dry-run.")
 
@@ -2295,7 +2304,7 @@ def cmd_storage_parity_check(args):
     raw_accounts = getattr(args, "accounts", None)
     parsed_accounts = (
         [item.strip().lower() for item in str(raw_accounts).split(",") if item.strip()]
-        if raw_accounts
+        if raw_accounts is not None
         else None
     )
     try:
@@ -3135,7 +3144,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_storage_parity = storage_sub.add_parser("parity-check", help="Phase 2: L1 static data + shadow scan + L2 13-route OM HTTP parity")
     p_storage_parity.add_argument("--sqlite", required=True, help="path to staged SQLite database")
-    p_storage_parity.add_argument("--accounts", default=None, help="comma-separated account slugs (e.g. lx,hb,sy)")
+    p_storage_parity.add_argument("--accounts", default=None, help="comma-separated nav.accounts subset (default: configured NAV scope)")
     p_storage_parity.add_argument("--as-of-month", default=None, help="YYYY-MM month for capital-facts parity")
     p_storage_parity.add_argument("--from-export-dir", default=None, help="static export directory (L1-only comparison)")
     p_storage_parity.add_argument("--data-dir", default=None, help="local PM data directory")

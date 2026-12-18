@@ -114,3 +114,8 @@ def test_cash_flow_refusal_keeps_structured_reason_and_diagnostic():
     assert diagnostic['first_error_category'] == diagnostic['final_error_category'] == 'cash_flow_dataset_blocked'
     assert diagnostic['status'] == 'failed'
     assert 'PRIVATE' not in json.dumps(diagnostic)
+
+
+@pytest.fixture(autouse=True)
+def _custom_deployment_nav_scope(nav_scope_config):
+    nav_scope_config(['lx', 'hb', 'sy'])

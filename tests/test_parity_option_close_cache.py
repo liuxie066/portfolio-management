@@ -345,3 +345,8 @@ def test_original_request_retains_error_after_missing_batch_is_filled():
     with pytest.raises(TimeoutError, match='original batch exception'):
         frozen(['US.C', 'US.B', 'US.A'], day)
     assert len(calls) == 3
+
+
+@pytest.fixture(autouse=True)
+def _custom_deployment_nav_scope(nav_scope_config):
+    nav_scope_config(['lx', 'hb', 'sy'])

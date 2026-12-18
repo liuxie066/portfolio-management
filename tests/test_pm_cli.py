@@ -1493,7 +1493,8 @@ def test_pm_daily_prefers_service_for_nav_and_distribution():
     ]
 
 
-def test_pm_daily_job_prefers_service_client():
+def test_pm_daily_job_prefers_service_client(nav_scope_config):
+    nav_scope_config(['alice', 'bob'])
     import src.service.client as client_module
 
     calls = []

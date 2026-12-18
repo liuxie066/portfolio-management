@@ -57,7 +57,7 @@ def test_morning_syncs_both_accounts_then_runs_one_multi_account_nav_job(tmp_pat
     assert calls == [
         "futu sync --account lx --write --confirm --json --no-service|port=unset",
         "futu sync --account sy --write --confirm --json --no-service|port=unset",
-        "daily-job --accounts lx,hb,sy --write --confirm --json --no-service|port=unset",
+        "daily-job --accounts lx,sy --write --confirm --json --no-service|port=unset",
     ]
 
 
@@ -97,7 +97,7 @@ def test_missing_legacy_sy_env_does_not_affect_unified_profile_routing(tmp_path)
     assert calls.read_text(encoding="utf-8").splitlines() == [
         "futu sync --account lx --write --confirm --json --no-service|port=unset",
         "futu sync --account sy --write --confirm --json --no-service|port=unset",
-        "daily-job --accounts lx,hb,sy --write --confirm --json --no-service|port=unset",
+        "daily-job --accounts lx,sy --write --confirm --json --no-service|port=unset",
     ]
     assert result.stderr == ""
 
@@ -106,7 +106,7 @@ def test_missing_legacy_sy_env_does_not_affect_unified_profile_routing(tmp_path)
 def test_morning_resume_preserves_the_confirmed_balance_capture(tmp_path):
     result, calls, _ = _run(tmp_path, "morning-resume")
     assert result.returncode == 0
-    assert calls == ["daily-job --accounts lx,hb,sy --write --confirm --json --no-service|port=unset"]
+    assert calls == ["daily-job --accounts lx,sy --write --confirm --json --no-service|port=unset"]
 
 
 def test_sqlite_backup_mode_invokes_consistent_recovery_with_online_quiesce_defaults(tmp_path):

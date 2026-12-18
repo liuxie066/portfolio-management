@@ -138,14 +138,14 @@ artifact，不会触发 OpenD 刷新、飞书写入或重新计算；它使用�
 ./pm daily-job --json
 
 # 多账户真实写入
-./pm daily-job --accounts lx,alice --write --confirm --json
+./pm daily-job --accounts lx,sy --write --confirm --json
 
 # 先核对并同步富途现金、货币基金和证券持仓，再估值并写 NAV
 ./pm futu sync --account lx --write --confirm --json
 ./pm daily-job --account lx --write --confirm --json
 
 # 手工指定 NAV 日期
-./pm daily-job --accounts lx,alice --nav-date 2026-05-22 --write --confirm --json
+./pm daily-job --accounts lx,sy --nav-date 2026-05-22 --write --confirm --json
 ```
 
 持久后台富途刷新在成功写入并核验可信的股票/ETF 数量变化后，通过同一 Agent
@@ -188,6 +188,13 @@ mode 不接受明文 Secret。通知失败会记录在返回值的 `receipt` 字
 折算后写回富途名下的 `CNY-CASH`。货币基金用 `fund_assets` 更新独立的 `CNY-MMF`。
 两条记录分别回读，按各自金额计入 NAV。富途外部出入金和净值份额仍由 Cash Flow 流程
 核验。
+
+`nav.accounts` 是每日结算及业务影子对账的共享账户范围，未配置时为 `[lx, sy]`。
+HB 保留持仓、交易、现金流和历史 NAV 查询及独立历史维护入口，不参与每日结算和业务影子对账。
+显式传入范围外账户会在结算、同步或通知前拒绝；`include_disabled_accounts` 不绕过此范围。
+省略账户时，daily-job 仅从当前持仓中发现范围内账户；结果的 `configured_accounts` 和
+`complete_account_scope` 区分完整范围与单户结果。自定义部署应显式设置自己的 `nav.accounts`，
+单户调用只能选择其中账户。
 
 `daily-job` 是单账户和多账户的统一入口。未显式传 `--nav-date` 时，它会取运行日前最近业务日。只有带受支持 `details.finality`、明确 `status=final` 且日期匹配的同日记录才会幂等返回 `skipped_existing_nav`；旧记录、手工记录或 finality 不匹配会阻断为 `existing_nav_not_final`，不会因“行已存在”而误判完成。真实执行完成后会通过同一“刘看山”应用发送一条多账户 NAV 汇总回执；dry-run 不发送，通知失败不会覆盖 NAV 写入结果。
 
@@ -236,7 +243,7 @@ NAV/校验读取不触发补全。币种按有来源的离线代码目录校验�
 
 生产 installer 生成五组独立 timer：周一至周六 `08:10 Asia/Shanghai` 先核对
 lx/sy 的富途账户现金、货币基金和证券持仓，再单次执行
-`daily-job --accounts lx,hb,sy`；周一至周五 `17:10` 重复富途核对但不
+`daily-job --accounts lx,sy`；周一至周五 `17:10` 重复富途核对但不
 写 NAV；Cash Flow scanner 每 15 分钟运行一次；NAV 回执 dispatcher 每 5
 分钟重试本地 outbox；独立的 `portfolio-sqlite-backup.timer` 默认每日 `03:30`
 通过 `scripts/portfolio_scheduled_job.sh sqlite-backup` 生成一致恢复集热备

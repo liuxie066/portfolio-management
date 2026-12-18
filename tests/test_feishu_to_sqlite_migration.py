@@ -1191,6 +1191,7 @@ def _setup_real_wal_live_cutover_env(tmp_path: Path, monkeypatch: pytest.MonkeyP
 def test_phase3_real_wal_dual_baseline_isolated_rehearsal_and_pure_fs_verification(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    nav_scope_config,
 ):
     data_dir, portfolio_path, effects_path, _op_path, shadow_eff_path, price_fetcher = _setup_real_wal_live_cutover_env(
         tmp_path,
@@ -1265,6 +1266,7 @@ def test_phase3_real_wal_dual_baseline_isolated_rehearsal_and_pure_fs_verificati
     assert pure_fs_check["ok"] is True
     assert pure_fs_check["pure_filesystem_only"] is True
     monkeypatch.undo()
+    nav_scope_config(['lx', 'hb', 'sy'])
 
     # Injected failure during isolated T0 rehearsal still leaves live target 100% untouched!
     def _inject_failure(iso_dir: Path) -> None:
@@ -3699,3 +3701,8 @@ def test_migration_preserves_timestamp_type_and_shadow_source_hash(tmp_path, tim
         storage.client.tables['cash_flow'][0]['fields']['updated_at'] = timestamp + 1
         changed = CashFlowEffectService(storage=storage, store=store, calendar=_offline_calendar()).scan(enqueue_receipts=False)
         assert changed['changed'] == 1
+
+
+@pytest.fixture(autouse=True)
+def _custom_deployment_nav_scope(nav_scope_config):
+    nav_scope_config(['lx', 'hb', 'sy'])

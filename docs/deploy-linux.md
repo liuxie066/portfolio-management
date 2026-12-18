@@ -351,7 +351,7 @@ sudo journalctl -u portfolio-nav-daily.service -u portfolio-futu-evening.service
 定时任务由版本化的 `scripts/portfolio_scheduled_job.sh` 编排。早间模式依次执行 lx、sy 完整 Futu 同步，再单次执行：
 
 ```bash
-pm daily-job --accounts lx,hb,sy --write --confirm --json --no-service
+pm daily-job --accounts lx,sy --write --confirm --json --no-service
 ```
 
 晚间模式只执行两个 `pm futu sync`。两个账户都会被尝试；任一同步失败时，
@@ -556,3 +556,13 @@ pip 索引，仅用本地二进制 wheel 安装并执行 `pip check`。成功后
 健康检查失败时，停止新版长进程并恢复此前的链接。首次迁移还应恢复旧单元
 和 launcher，再读回当前路径、版本、API 和原任务状态。每次在切换预览中确认
 服务操作权限和恢复命令。
+
+### Scheduled NAV scope
+
+The shared `scripts/portfolio_scheduled_job.sh` morning and morning-resume paths
+settle only `lx,sy`. Normal morning still syncs both Futu accounts and blocks the
+whole NAV group if either sync fails; resume uses already confirmed captures.
+`nav.accounts` defaults to `[lx, sy]` without a runtime config migration. HB history
+is retained and queryable. Custom deployments must explicitly configure their
+business account scope. This code change does not modify installed schedules or
+activate a new release; those require a separately authorized upgrade.

@@ -462,3 +462,12 @@ requires an infrastructure-level constraint.
   application service only for local recovery.
 - New product behavior should enter `PortfolioService` and then be exposed by
   HTTP/CLI. Do not add service behavior to `skill_api.py`.
+
+### Daily NAV business scope
+
+`nav.accounts` (default `[lx, sy]`) applies to CLI, HTTP `/daily-nav-job`, direct
+service jobs and valuation replay. An explicit out-of-scope selection returns
+`NAV_ACCOUNT_SCOPE_REJECTED` at the receipt-facing service boundary (the internal
+job raises `ValueError`) before synchronization, writes or notifications. The
+`include_disabled_accounts` flag only affects registered disabled accounts within
+this business scope. Ordinary account/history read APIs remain unfiltered.

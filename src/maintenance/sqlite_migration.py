@@ -34,6 +34,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optio
 import unicodedata
 
 from src import config
+from src.app.nav_account_scope import nav_accounts, resolve_nav_accounts
 from src.app.business_calendar_service import BusinessCalendarService
 from src.app.cash_flow_effect_service import CashFlowEffectService
 from src.app.cash_flow_effect_store import (
@@ -3243,18 +3244,25 @@ def import_feishu_to_sqlite(
     }
 
 
-def _read_effects_snapshot(effects_db_path: Path) -> Dict[tuple[str, str], List[Dict[str, Any]]]:
+def _read_effects_snapshot(effects_db_path: Path, accounts: Optional[Sequence[str]] = None) -> Dict[tuple[str, str], List[Dict[str, Any]]]:
     """Read all effect chains from cash_flow_effects.sqlite3 read-only and verify digests."""
     conn = _open_readonly(effects_db_path)
     try:
+        scope_sql = ""
+        params: tuple = ()
+        if accounts is not None:
+            params = tuple(accounts)
+            marks = ",".join("?" for _ in params)
+            scope_sql = f"WHERE (effect_kind, record_id) IN (SELECT effect_kind, record_id FROM cash_flow_effects WHERE account IN ({marks}))"
         rows = conn.execute(
-            """
+            f"""
             SELECT effect_id, effect_kind, hash_contract_version, record_id, version,
                    source_hash, source_json, state, mode, account, broker, currency,
                    signed_amount, flow_date, last_error
             FROM cash_flow_effects
+            {scope_sql}
             ORDER BY effect_kind ASC, record_id ASC, version ASC
-            """
+            """, params
         ).fetchall()
         chains: Dict[tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
         for row in rows:
@@ -3342,8 +3350,10 @@ def _copy_workflow_state_to_isolated_dir(
 def _evaluate_foreign_fx_confirmations_detailed(
     storage: Any,
     operation_store: Optional[OperationStateStore],
+    accounts: Optional[Sequence[str]] = None,
 ) -> Dict[str, Dict[str, Any]]:
-    raw_rows = storage.get_raw_cash_flows(require_complete=True)
+    raw_rows = (storage.get_raw_cash_flows(require_complete=True) if accounts is None else
+                [r for account in accounts for r in storage.get_raw_cash_flows(account=account, require_complete=True)])
     results: Dict[str, Dict[str, Any]] = {}
     foreign_count = 0
     incomplete = []
@@ -3396,12 +3406,15 @@ def _foreign_fx_coverage(detail, diffs):
     return {**detail, "status": status, "covered": status == "covered_valid"}
 
 
-def _count_fx_confirmations(op_db_path: Optional[Path]) -> int:
+def _count_fx_confirmations(op_db_path: Optional[Path], record_ids: Optional[Sequence[str]] = None) -> int:
     if op_db_path is None or not op_db_path.is_file():
         return 0
     conn = _open_readonly(op_db_path)
     try:
-        return int(conn.execute("SELECT COUNT(*) FROM cash_flow_fx_confirmations").fetchone()[0])
+        if record_ids is None:
+            return int(conn.execute("SELECT COUNT(*) FROM cash_flow_fx_confirmations").fetchone()[0])
+        return sum(int(conn.execute("SELECT COUNT(*) FROM cash_flow_fx_confirmations WHERE record_id = ?", (rid,)).fetchone()[0])
+                   for rid in set(record_ids))
     finally:
         conn.close()
 
@@ -3581,6 +3594,109 @@ def _compute_portfolio_effects_input_digests(sqlite_path: Path) -> Dict[str, str
         conn.close()
 
 
+def _sqlite_account_ids(path: Path) -> list[str]:
+    conn = _open_readonly(path)
+    try:
+        return [str(r[0]) for r in conn.execute("SELECT account_id FROM accounts ORDER BY account_id")]
+    finally:
+        conn.close()
+
+
+class _ScopedParityStorage:
+    """Business read view for L2 only; the complete backing storage is never altered."""
+
+    def __init__(self, storage: Any, accounts: Sequence[str]) -> None:
+        self._base = storage
+        self._accounts = list(accounts)
+
+    def list_account_sources(self, **kwargs: Any) -> Any:
+        from src.storage.protocol import AccountSourcesDiscovery, validate_account_sources_discovery
+
+        discover = self._base.list_account_sources
+        implementation = getattr(discover, "__func__", None)
+        # Run discovery through the read view so unscoped holdings reads are scoped too.
+        raw = implementation(self, **kwargs) if implementation is not None else discover(**kwargs)
+        sources, warnings = validate_account_sources_discovery(raw)
+        return AccountSourcesDiscovery(
+            sources={k: [a for a in values if a in self._accounts] for k, values in sources.items()},
+            warnings=warnings,
+        )
+
+    def get_raw_holdings(self, *, account: Any = None, **kwargs: Any) -> Any:
+        if account is not None:
+            return self._base.get_raw_holdings(account=account, **kwargs)
+        # Unknown-account records retain the existing global orphan protection.
+        from src.storage.protocol import iter_account_values
+
+        return [r for r in self._base.get_raw_holdings(**kwargs)
+                if not list(iter_account_values(r.raw_fields.get("account")))
+                or set(iter_account_values(r.raw_fields.get("account"))) & set(self._accounts)]
+
+    def get_raw_cash_flows(self, *, account: Any = None, **kwargs: Any) -> Any:
+        if account is not None:
+            return self._base.get_raw_cash_flows(account=account, **kwargs)
+        return [r for acc in self._accounts for r in self._base.get_raw_cash_flows(account=acc, **kwargs)]
+
+    def get_holdings(self, account: Any = None, **kwargs: Any) -> Any:
+        if account is not None:
+            return self._base.get_holdings(account=account, **kwargs)
+        return [h for acc in self._accounts for h in self._base.get_holdings(account=acc, **kwargs)]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
+
+class _ShadowScanInputStorage:
+    """Limit one parity scan's authoritative input without changing normal scanners."""
+
+    def __init__(self, storage: Any, flows: Sequence[Any]) -> None:
+        self._base = storage
+        self._flows = list(flows)
+
+    def get_raw_cash_flows(self) -> list[Any]:
+        return list(self._flows)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
+
+def _shadow_scan_inputs(storage: Any, seed_effects: Path,
+                        accounts: Sequence[str]) -> Dict[str, list[Any]]:
+    """Retain affected identities; refuse unresolved moves across the business boundary."""
+    from src.app.account_service import normalize_accounts
+
+    conn = _open_readonly(seed_effects)
+    try:
+        owners = {str(row["record_id"]): str(row["account"] or "") for row in conn.execute(
+            """SELECT e.record_id, e.account FROM cash_flow_effects e
+               WHERE e.effect_kind = 'cash_flow' AND e.version = (
+                   SELECT MAX(p.version) FROM cash_flow_effects p
+                   WHERE p.effect_kind = e.effect_kind AND p.record_id = e.record_id)"""
+        )}
+    finally:
+        conn.close()
+    selected = set(accounts)
+    inputs: Dict[str, list[Any]] = {account: [] for account in accounts}
+    # A complete raw identity read distinguishes a genuine deletion from a move out.
+    for raw in storage.get_raw_cash_flows(require_complete=True):
+        current = set(normalize_accounts(raw.raw_fields.get("account")) or [])
+        previous = owners.get(raw.record_id)
+        affected = (current | {previous}) & selected
+        if not affected:
+            continue
+        if (raw.record_id in owners and previous not in selected) or current - selected or len(current) != 1:
+            raise MigrationError(
+                "cash-flow identity crossed the selected shadow account boundary; "
+                "resolve the migration explicitly before proving selected-account parity",
+                code="SHADOW_ACCOUNT_BOUNDARY_CHANGE",
+                details={"record_id": raw.record_id, "previous_account": previous,
+                         "current_accounts": sorted(current), "affected_accounts": sorted(affected)},
+            )
+        for account in affected:
+            inputs[account].append(raw)
+    return inputs
+
+
 def run_shadow_workflow_parity(
     *,
     feishu_storage: Any,
@@ -3589,9 +3705,11 @@ def run_shadow_workflow_parity(
     operation_db_path: Optional[Path | str] = None,
     data_dir: Optional[Path | str] = None,
     calendar: Optional[BusinessCalendarService] = None,
+    accounts: Optional[Sequence[str]] = None,
     out_sqlite_shadow_effects_path: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """Phase 1(3): Same-starting-point isolated dual-backend shadow scan & FX confirmation parity."""
+    target_accounts = resolve_nav_accounts(accounts)
     if feishu_storage is None:
         raise MigrationError(
             "run_shadow_workflow_parity requires an explicit feishu_storage instance",
@@ -3643,8 +3761,12 @@ def run_shadow_workflow_parity(
         seed_sqlite_path = seed_dir / "portfolio.sqlite3"
         _sqlite_backup_file(resolved_sqlite, seed_sqlite_path)
 
-        pre_scan_chains = _read_effects_snapshot(seed_eff_path)
-        pre_fx_count = _count_fx_confirmations(seed_op_path)
+        pre_scan_chains = _read_effects_snapshot(seed_eff_path, target_accounts)
+        fx_record_ids = {r.record_id for acc in target_accounts
+                         for r in feishu_storage.get_raw_cash_flows(account=acc, require_complete=True)}
+        fx_record_ids.update(key[1] for key in pre_scan_chains if key[0] == "cash_flow")
+        pre_fx_count = _count_fx_confirmations(seed_op_path, fx_record_ids)
+        global_fx_seed_count = _count_fx_confirmations(seed_op_path)
         seed_portfolio_digests = _compute_portfolio_effects_input_digests(seed_sqlite_path)
         eff_meta_conn = _open_readonly(seed_eff_path)
         try:
@@ -3671,16 +3793,19 @@ def run_shadow_workflow_parity(
             storage_backend="feishu",
         ):
             feishu_store = CashFlowEffectStore(feishu_eff_path, data_dir=feishu_dir)
-            feishu_scan = CashFlowEffectService(
-                storage=feishu_storage,
+            scan_inputs = _shadow_scan_inputs(feishu_storage, seed_eff_path, target_accounts)
+            scans = [CashFlowEffectService(
+                storage=_ShadowScanInputStorage(feishu_storage, scan_inputs[acc]),
                 store=feishu_store,
                 calendar=frozen_calendar,
                 futu_provider_factory=_forbid_futu_provider,
-            ).scan(enqueue_receipts=False)
+            ).scan(account=acc, enqueue_receipts=False) for acc in target_accounts]
+            feishu_scan = {key: sum(scan.get(key, 0) or 0 for scan in scans)
+                    for key in ("added", "changed", "deleted", "blocked")}
             feishu_op_store = OperationStateStore(feishu_op_path, read_only=True, data_dir=feishu_dir)
-            feishu_fx_detail = _evaluate_foreign_fx_confirmations_detailed(feishu_storage, feishu_op_store)
+            feishu_fx_detail = _evaluate_foreign_fx_confirmations_detailed(feishu_storage, feishu_op_store, target_accounts)
             feishu_fx_eval = feishu_fx_detail["evaluations"]
-            post_fx_count_feishu = _count_fx_confirmations(feishu_op_path)
+            post_fx_count_feishu = _count_fx_confirmations(feishu_op_path, fx_record_ids)
 
         with _isolated_data_dir_env(
             sqlite_dir,
@@ -3691,19 +3816,25 @@ def run_shadow_workflow_parity(
         ):
             sqlite_storage = SqliteStorage(db_path=sqlite_copy, data_dir=sqlite_dir)
             sqlite_store = CashFlowEffectStore(sqlite_eff_path, data_dir=sqlite_dir)
-            sqlite_scan = CashFlowEffectService(
-                storage=sqlite_storage,
+            scan_inputs = _shadow_scan_inputs(sqlite_storage, seed_eff_path, target_accounts)
+            scans = [CashFlowEffectService(
+                storage=_ShadowScanInputStorage(sqlite_storage, scan_inputs[acc]),
                 store=sqlite_store,
                 calendar=frozen_calendar,
                 futu_provider_factory=_forbid_futu_provider,
-            ).scan(enqueue_receipts=False)
+            ).scan(account=acc, enqueue_receipts=False) for acc in target_accounts]
+            sqlite_scan = {key: sum(scan.get(key, 0) or 0 for scan in scans)
+                    for key in ("added", "changed", "deleted", "blocked")}
             sqlite_op_store = OperationStateStore(sqlite_op_path, read_only=True, data_dir=sqlite_dir)
-            sqlite_fx_detail = _evaluate_foreign_fx_confirmations_detailed(sqlite_storage, sqlite_op_store)
+            sqlite_fx_detail = _evaluate_foreign_fx_confirmations_detailed(sqlite_storage, sqlite_op_store, target_accounts)
             sqlite_fx_eval = sqlite_fx_detail["evaluations"]
 
-        feishu_chains = _read_effects_snapshot(feishu_eff_path)
-        sqlite_chains = _read_effects_snapshot(sqlite_eff_path)
-        post_fx_count_sqlite = _count_fx_confirmations(sqlite_op_path)
+        feishu_chains = _read_effects_snapshot(feishu_eff_path, target_accounts)
+        sqlite_chains = _read_effects_snapshot(sqlite_eff_path, target_accounts)
+        post_fx_count_sqlite = _count_fx_confirmations(sqlite_op_path, fx_record_ids)
+        global_fx_counts = {"seed": global_fx_seed_count,
+                            "feishu": _count_fx_confirmations(feishu_op_path),
+                            "sqlite": _count_fx_confirmations(sqlite_op_path)}
 
         # Compare Feishu vs SQLite shadow chains per (effect_kind, record_id)
         effect_diffs: List[Dict[str, Any]] = []
@@ -3764,6 +3895,10 @@ def run_shadow_workflow_parity(
 
         # Compare FX confirmation evaluations on foreign cash flows
         fx_diffs: List[Dict[str, Any]] = []
+        for backend in ("feishu", "sqlite"):
+            if global_fx_counts[backend] != global_fx_counts["seed"]:
+                fx_diffs.append({"reason": f"{backend}_global_historical_fx_confirmation_count_changed",
+                                 "before": global_fx_counts["seed"], "after": global_fx_counts[backend]})
         if feishu_fx_detail != sqlite_fx_detail:
             fx_diffs.append({"reason": "foreign_fx_coverage_mismatch"})
         if post_fx_count_feishu != pre_fx_count:
@@ -3789,12 +3924,14 @@ def run_shadow_workflow_parity(
         if validated_shadow_out is not None and ok:
             binding_payload = {
                 "binding_version": SHADOW_BINDING_VERSION,
+                "business_accounts": target_accounts,
+                "complete_account_scope": set(target_accounts) == set(_sqlite_account_ids(resolved_sqlite)),
                 "portfolio_database_id": seed_portfolio_digests["portfolio_database_id"],
                 "import_manifest_sha256": seed_portfolio_digests["import_manifest_sha256"],
                 "cash_flow_digest": seed_portfolio_digests["cash_flow_digest"],
                 "holdings_cash_digest": seed_portfolio_digests["holdings_cash_digest"],
                 "effects_database_id": seed_effects_db_id,
-                "shadow_chains_digest": _effects_chains_digest(sqlite_chains),
+                "shadow_chains_digest": _effects_chains_digest(_read_effects_snapshot(sqlite_eff_path)),
             }
             binding_json = _canonical_json(binding_payload)
             binding_sha = hashlib.sha256(binding_json.encode("utf-8")).hexdigest()
@@ -3848,12 +3985,15 @@ def run_shadow_workflow_parity(
         "success": ok,
         "ok": ok,
         "shadow_effects_path": published_shadow_path,
+        "accounts": target_accounts,
+        "complete_business_scope": set(target_accounts) == set(nav_accounts()),
         "effect_chain_count": len(all_keys),
         "effect_diff_count": len(effect_diffs),
         "effect_diffs": effect_diffs,
         "new_or_changed_vs_baseline_count": len(new_or_changed_vs_baseline),
         "new_or_changed_vs_baseline": new_or_changed_vs_baseline,
         "historical_fx_confirmation_count": post_fx_count_sqlite,
+        "global_historical_fx_confirmation_counts": global_fx_counts,
         "foreign_cash_flow_checked_count": len(sqlite_fx_eval),
         "fx_confirmation_coverage": _foreign_fx_coverage(sqlite_fx_detail, fx_diffs),
         "fx_diff_count": len(fx_diffs),
@@ -4594,19 +4734,19 @@ def _extract_nav_metrics_for_parity(item: Mapping[str, Any]) -> Dict[str, Any]:
                 return src[field]
         return None
 
-    plan_digest = (
-        nav_result.get("snapshot_plan_digest")
-        or snapshot_plan.get("plan_digest")
-        or details.get("snapshot_plan_digest")
-        or snapshot.get("plan_digest")
-    )
+    plan_digest = next((value for value in (
+        nav_result.get("snapshot_plan_digest"),
+        snapshot_plan.get("plan_digest"),
+        details.get("snapshot_plan_digest"),
+        snapshot.get("plan_digest"),
+    ) if value is not None), None)
 
     metrics: Dict[str, Any] = {
         "account": item.get("account"),
         "status": item.get("status"),
         "success": item.get("success"),
         "date": item.get("date"),
-        "snapshot_plan_digest": plan_digest,
+        "snapshot_plan_digest": plan_digest if isinstance(plan_digest, str) and plan_digest.strip() else None,
     }
     for field in (
         "total_value",
@@ -4624,7 +4764,7 @@ def _extract_nav_metrics_for_parity(item: Mapping[str, Any]) -> Dict[str, Any]:
             try:
                 metrics[field] = canonical_decimal_text(val, field_name=field)
             except Exception:
-                metrics[field] = val
+                metrics[field] = None
         else:
             metrics[field] = None
     return metrics
@@ -4729,6 +4869,7 @@ def verify_l2_parity(
     futu_sync_service_factory: Optional[Callable[[Any, str], Any]] = None,
 ) -> Dict[str, Any]:
     """Phase 2 L2: Isolated 13-route OM V1 HTTP parity + dual-scenario daily-job dry-run parity."""
+    target_accounts = resolve_nav_accounts(accounts)
     from fastapi.testclient import TestClient
     from src.app.daily_nav_job_service import DailyNavJobService
     from src.portfolio import PortfolioManager
@@ -4771,7 +4912,6 @@ def verify_l2_parity(
             code="MISSING_NAV_SCENARIO_DATES",
         )
 
-    target_accounts = [str(a).strip().lower() for a in accounts if str(a).strip()]
     if not target_accounts:
         raise ValueError("verify_l2_parity requires at least one account")
     primary_account = target_accounts[0]
@@ -5127,6 +5267,7 @@ def verify_l2_parity(
                     storage = SqliteStorage(db_path=iso_sqlite, data_dir=iso_dir)
                 else:
                     storage = feishu_storage
+                storage = _ScopedParityStorage(storage, target_accounts)
                 op_store = OperationStateStore(iso_op, data_dir=iso_dir)
                 portfolio = PortfolioManager(
                     storage, price_fetcher=frozen_price_fetcher,
@@ -5458,7 +5599,7 @@ def verify_l2_parity(
                     "reason": "account did not calculate non-skipped NAV successfully",
                     "item": item,
                 })
-            elif any(item.get(m) is None for m in ("total_value", "nav", "shares", "snapshot_plan_digest")):
+            elif any(item.get(m) is None for m in ("total_value", "nav", "shares", "share_change", "mtd_nav_change", "ytd_nav_change", "pnl", "mtd_pnl", "ytd_pnl", "snapshot_plan_digest")):
                 nav_diffs.append({
                     "scenario": "scenario_b_calculable_day",
                     "backend": label,
@@ -5471,6 +5612,8 @@ def verify_l2_parity(
         "success": ok,
         "ok": ok,
         "accounts": target_accounts,
+        "configured_accounts": nav_accounts(),
+        "complete_business_scope": set(target_accounts) == set(nav_accounts()),
         "as_of_month": as_of_month,
         "existing_nav_date": validated_existing_nav_date,
         "calculable_nav_date": validated_calculable_nav_date,
@@ -5516,6 +5659,8 @@ def run_parity_check(
     out_sqlite_shadow_effects_path: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """Combined Phase 2 parity check (L1 + Phase 1 shadow scan + L2 13-route OM HTTP)."""
+    business_requested = from_export_dir is None and (include_shadow or include_l2)
+    resolved_accounts = resolve_nav_accounts(accounts) if business_requested else []
     if feishu_storage is not None and from_export_dir is not None:
         raise ValueError("specify either feishu_storage or from_export_dir, not both")
 
@@ -5561,20 +5706,11 @@ def run_parity_check(
             operation_db_path=resolved_op,
             data_dir=resolved_data,
             calendar=shared_calendar,
+            accounts=resolved_accounts,
             out_sqlite_shadow_effects_path=out_sqlite_shadow_effects_path,
         )
 
     if include_l2:
-        resolved_accounts = list(accounts or [])
-        if not resolved_accounts:
-            conn = _open_readonly(Path(sqlite_path).expanduser().resolve())
-            try:
-                resolved_accounts = [
-                    str(r["account_id"])
-                    for r in conn.execute("SELECT account_id FROM accounts ORDER BY account_id ASC").fetchall()
-                ]
-            finally:
-                conn.close()
         resolved_month = as_of_month or bj_today().strftime("%Y-%m")
         result["l2"] = verify_l2_parity(
             feishu_storage=resolved_feishu_storage,
@@ -5600,15 +5736,24 @@ def run_parity_check(
     if include_l2:
         all_ok = all_ok and (result["l2"] is not None and bool(result["l2"]["ok"]))
 
+    business_complete = business_requested and set(resolved_accounts) == set(nav_accounts())
+    full_storage_scope = set(resolved_accounts) == set(_sqlite_account_ids(Path(sqlite_path)))
+    if mode == "full_parity":
+        mode = ("full_parity" if full_storage_scope else "business_parity") if business_complete else "partial_diagnostic"
+    result["accounts"] = resolved_accounts
     result["mode"] = mode
     result["coverage"] = {
         "foreign_fx_coverage_status": ((result["shadow"] or {}).get("fx_confirmation_coverage") or {}).get("status", "shadow_not_run"),
         "foreign_fx_covered": bool(((result["shadow"] or {}).get("fx_confirmation_coverage") or {}).get("covered", False)),
         "l1": True,
+        "business_accounts": resolved_accounts,
+        "complete_business_parity": bool(business_complete and include_shadow and include_l2),
         "shadow": result["shadow"] is not None,
         "l2": result["l2"] is not None,
         "complete_cutover_parity": bool(
-            from_export_dir is None
+            full_storage_scope
+            and business_complete
+            and from_export_dir is None
             and include_shadow
             and include_l2
             and result["shadow"] is not None
@@ -5813,6 +5958,11 @@ def _verify_shadow_binding(
             code="STALE_SHADOW_EFFECTS_DB",
         ) from exc
 
+    if binding.get("complete_account_scope") is False:
+        raise MigrationError(
+            "business-scoped shadow is not full-storage cutover evidence",
+            code="SCOPED_SHADOW_NOT_CUTOVER_READY",
+        )
     mismatches: Dict[str, Dict[str, Any]] = {}
     actual_chains_digest = _effects_chains_digest(shadow_chains)
     if binding.get("shadow_chains_digest") != actual_chains_digest:

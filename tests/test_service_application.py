@@ -1711,7 +1711,8 @@ def test_portfolio_service_receipt_failure_does_not_change_sync_success(monkeypa
     assert result["receipt"]["success"] is False
 
 
-def test_portfolio_service_daily_nav_job_sends_one_receipt(monkeypatch, tmp_path):
+def test_portfolio_service_daily_nav_job_sends_one_receipt(monkeypatch, tmp_path, nav_scope_config):
+    nav_scope_config(['lx', 'hb', 'sy'])
     calls = []
 
     class FakeDailyNavJobService:
