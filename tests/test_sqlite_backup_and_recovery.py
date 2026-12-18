@@ -190,7 +190,8 @@ def _seed_full_runtime_dir(data_dir: Path) -> dict:
     futu_store.save(
         "lx",
         "sync-1",
-        {"success": True, "account": "lx", "holdings_digest": digest},
+        {"success": True, "account": "lx", "holdings_digest": digest,
+         "holdings_digest_version": "pm.futu_holdings_digest.v3"},
     )
 
     # 6. Compensation log

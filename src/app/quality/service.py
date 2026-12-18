@@ -13,7 +13,7 @@ from src import config
 from src.app.futu_sync_evidence import FutuSyncEvidenceStore, FUTU_ASSET_DATASETS
 from src.app.nav_finality import evaluate_nav_finality
 
-from .artifact import QualityArtifactStore
+from .artifact import EXACT_COST_POLICY_VERSION, QualityArtifactStore
 from .futu_evidence import (
     ReceiptFreshness,
     evaluate_receipt_freshness,
@@ -110,7 +110,7 @@ class PMQualityService:
             "producer": {
                 "service": "portfolio-management",
                 "producer_version": (_ROOT / "VERSION").read_text().strip(),
-                "policy_version": "quality-policy-v1",
+                "policy_version": EXACT_COST_POLICY_VERSION,
                 "instance_id": self.instance_id,
                 "policy_summary": {
                     "regular_scan_minutes": 15,
@@ -493,6 +493,11 @@ class PMQualityService:
         result = []
         for dataset_id in ids:
             verdict = verdicts.get(dataset_id) or {}
+            if dataset_id == 'pm.cost_basis':
+                from src.app.futu_sync_evidence import FUTU_HOLDINGS_DIGEST_VERSION
+                if (receipt.get('holdings_digest_version') != FUTU_HOLDINGS_DIGEST_VERSION
+                        and verdict.get('status') == 'trusted'):
+                    verdict = dict(status='unavailable', reason_code='EXACT_COST_PROOF_VERSION_REQUIRED')
             status = verdict.get("status")
             if status not in {"trusted", "untrusted", "unavailable"}:
                 status = "unavailable"
@@ -762,8 +767,8 @@ class PMQualityService:
             return ["cost_report", "pnl_report"]
         return ["official_nav", "portfolio_report"]
 
+    @staticmethod
     def _dataset(
-        self,
         *,
         dataset_id: str,
         account: str,

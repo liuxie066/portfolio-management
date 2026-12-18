@@ -9,17 +9,25 @@ from typing import Any, Mapping
 
 from src import config
 from src.domain.holding_values import canonical_holding_number
-from src.domain.snapshot_contracts import digest_payload, exact_holding_quantity, finite_decimal
+from src.domain.snapshot_contracts import digest_payload, exact_holding_quantity, exact_holding_avg_cost, finite_decimal
 from src.process_lock import host_quiesce_shared, resolve_quiesce_data_dir
 from src.time_utils import TZ_SHANGHAI, bj_today
 
 
 FUTU_ASSET_DATASETS = ("pm.pending_asset", "pm.total_assets")
-FUTU_HOLDINGS_DIGEST_VERSION = "pm.futu_holdings_digest.v2"
+FUTU_HOLDINGS_DIGEST_VERSION = "pm.futu_holdings_digest.v3"
 
 
 def futu_holdings_digest(holdings) -> str:
-    """Bind the priced facts in one account to its verified Futu readback (exact Decimal v2)."""
+    return _futu_holdings_digest(holdings, include_cost=True)
+
+
+def futu_holdings_digest_legacy_v2(holdings) -> str:
+    """Historical exact-quantity digest; does not prove costs."""
+    return _futu_holdings_digest(holdings, include_cost=False)
+
+
+def _futu_holdings_digest(holdings, *, include_cost) -> str:
     rows = []
     for holding in holdings:
         if holding.broker != "富途":
@@ -35,6 +43,9 @@ def futu_holdings_digest(holdings) -> str:
             holding.contract_multiplier,
             holding.asset_class.value if holding.asset_class else None,
         ])
+        if include_cost:
+            cost = exact_holding_avg_cost(holding)
+            rows[-1].append(canonical_holding_number(finite_decimal(cost, field='avg_cost')) if cost is not None else None)
     return digest_payload(sorted(rows, key=lambda row: row[0]))
 
 
@@ -65,8 +76,9 @@ def _has_float_lossy_futu_quantity(holdings) -> bool:
     return False
 
 
-def futu_holdings_digest_matches(receipt: Mapping[str, Any], holdings) -> bool:
-    """Verify receipt holdings_digest against holdings using exact v2, with safe legacy v1 compatibility."""
+def futu_holdings_digest_matches(receipt: Mapping[str, Any], holdings, *, require_cost_proof=False) -> bool:
+    """Keep historical verification separate from a new v3 exact-cost proof."""
+    holdings = list(holdings)
     expected = receipt.get("holdings_digest")
     if not isinstance(expected, str) or len(expected) != 64:
         return False
@@ -76,9 +88,14 @@ def futu_holdings_digest_matches(receipt: Mapping[str, Any], holdings) -> bool:
     exact_digest = futu_holdings_digest(holdings)
     if version == FUTU_HOLDINGS_DIGEST_VERSION:
         return expected == exact_digest
+    if require_cost_proof:
+        return False
+    legacy_v2 = futu_holdings_digest_legacy_v2(holdings)
+    if version == 'pm.futu_holdings_digest.v2':
+        return expected == legacy_v2
     if version is not None:
         return False
-    if expected == exact_digest:
+    if expected == legacy_v2:
         return True
     # Legacy unversioned v1 receipt: only accept when every Futu quantity is float-exact,
     # so high-precision trailing-digit drift can never hide behind float rounding.
@@ -153,7 +170,7 @@ class FutuSyncEvidenceStore:
         if (
             cash_write.get("status") != "verified"
             or cash_write.get("snapshot_id") != latest.get("source_snapshot_id")
-            or not futu_holdings_digest_matches(latest, holdings)
+            or not futu_holdings_digest_matches(latest, holdings, require_cost_proof=True)
         ):
             raise ValueError("current Futu holdings do not match verified NAV capture")
         return cash_write
@@ -163,6 +180,7 @@ class FutuSyncEvidenceStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(f"{path.suffix}.tmp")
         with temporary.open("w", encoding="utf-8") as handle:
+            os.chmod(temporary, 0o600)
             json.dump(payload, handle, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             handle.flush()
             os.fsync(handle.fileno())

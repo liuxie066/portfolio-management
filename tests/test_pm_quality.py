@@ -101,6 +101,7 @@ def _receipt(
             "pending_asset": {"status": "succeeded"},
         },
         "success": success,
+        "holdings_digest_version": "pm.futu_holdings_digest.v3",
         "partial_write_possible": False,
         "reconciliation": {
             "status": "trusted" if {cost_status, cash_status, mmf_status} == {"trusted"} else "untrusted",
@@ -598,3 +599,84 @@ def test_nav_rejects_pending_or_total_failure_even_when_cash_and_mmf_match(monke
                 assert_official_nav_write_allowed(account="lx", receipt_store=store,
                     valuation_quality={"prices": {"status": "trusted"}, "fx": {"status": "trusted"}},
                     now=datetime(2026, 7, 26, 10, tzinfo=UTC))
+
+
+def test_old_cost_receipt_is_not_upgraded_but_cash_evidence_is_preserved(tmp_path,monkeypatch):
+    _configure(monkeypatch,tmp_path)
+    store=FutuSyncEvidenceStore(tmp_path/'receipts')
+    receipt=_receipt(observed_at_utc='2026-07-26T09:59:00Z')
+    receipt['holdings_digest_version']='pm.futu_holdings_digest.v2'
+    _publish_receipt(store,receipt)
+    storage=SimpleNamespace(get_nav_on_date=lambda *args:None)
+    service=PMQualityService(storage,receipt_store=store,
+        artifact_store=QualityArtifactStore(tmp_path/'status.json'),instance_id='test',
+        now_fn=lambda:datetime(2026,7,26,10,tzinfo=UTC))
+    datasets={item['dataset_id']:item for item in service.refresh(accounts=['lx'])['datasets']}
+    assert datasets['pm.cost_basis']['status']=='unavailable'
+    assert datasets['pm.cost_basis']['reason_codes']==['EXACT_COST_PROOF_VERSION_REQUIRED']
+    assert datasets['pm.cash_aggregate']['status']=='trusted'
+    assert datasets['pm.fund_mmf']['status']=='trusted'
+
+
+def test_cached_pre_upgrade_cost_trust_is_not_returned_as_new_proof(tmp_path):
+    import json
+    path=tmp_path/'status.json'
+    payload=dict(producer=dict(service='portfolio-management',policy_version='quality-policy-v1'),
+        datasets=[dict(dataset_id='pm.cost_basis',status='trusted',usable_for=['positions_display'],blocked_consumers=[],reason_codes=[]),
+                  dict(dataset_id='pm.cash_aggregate',status='trusted',usable_for=['nav'])],
+        summary=dict(dataset_counts=dict(trusted=2,unavailable=0,untrusted=0)))
+    path.write_text(json.dumps(payload))
+    before=path.read_bytes()
+    readback=QualityArtifactStore(path).read()
+    assert readback['datasets'][0]['status']=='unavailable'
+    assert readback['datasets'][0]['usable_for']==[]
+    assert readback['datasets'][1]['status']=='trusted'
+    assert readback['summary']['dataset_counts']==dict(trusted=1,unavailable=1,untrusted=0)
+    assert path.read_bytes()==before
+
+
+def test_r2_complete_old_artifact_has_consistent_checks_blocks_and_incident(tmp_path,monkeypatch):
+    from copy import deepcopy
+    _configure(monkeypatch,tmp_path)
+    receipt_store=FutuSyncEvidenceStore(tmp_path/'receipts')
+    _publish_receipt(receipt_store,_receipt(observed_at_utc='2026-07-26T09:59:00Z'))
+    artifact_store=QualityArtifactStore(tmp_path/'status.json')
+    storage=SimpleNamespace(
+        get_nav_history=lambda _account,days,fresh:[_final_nav()],
+        audit_nav_history_duplicates=lambda account:dict(success=True,duplicate_group_count=0))
+    service=PMQualityService(storage,receipt_store=receipt_store,
+        artifact_store=artifact_store,now_fn=lambda:datetime(2026,7,26,10,tzinfo=UTC))
+    original=service.build(accounts=['lx'])
+    assert all(item['status']=='trusted' for item in original['datasets'])
+    original['producer']['policy_version']='quality-policy-v1'
+    other=deepcopy([item for item in original['datasets'] if item['dataset_id']!='pm.cost_basis'])
+    artifact_store.publish(original)
+    before=artifact_store.path.read_bytes()
+    view=service.read_published()
+    cost=next(item for item in view['datasets'] if item['dataset_id']=='pm.cost_basis')
+    assert cost['status']=='unavailable'
+    assert cost['required_evidence_complete'] is False
+    assert cost['blocked_by']==['PM-COST-001']
+    assert cost['blocked_consumers']==['cost_report','pnl_report']
+    assert cost['usable_for']==[]
+    assert all(check['status']=='fail' and check['severity']=='blocking' for check in cost['checks'])
+    assert all('trusted' not in check['message'] for check in cost['checks'])
+    assert {'cost_report','pnl_report'}<=set(view['summary']['blocking_consumers'])
+    event=next(item for item in view['incidents'] if item['subject_id']=='pm.cost_basis')
+    assert event['reason_code']=='EXACT_COST_PROOF_VERSION_REQUIRED'
+    assert event['blocked_consumers']==cost['blocked_consumers']
+    assert event==PMQualityService._incident(cost,view['observed_at_utc'])
+    assert [item for item in view['datasets'] if item['dataset_id']!='pm.cost_basis']==other
+    assert artifact_store.path.read_bytes()==before
+    from src.service.application import PortfolioService
+    from src.service.http import create_app
+    from test_service_http import _client
+    facade=PortfolioService.__new__(PortfolioService)
+    facade._quality_service=service
+    assert facade.quality_status()==view
+    monkeypatch.setenv('PM_QUALITY_READ_TOKEN','synthetic-read-token')
+    response=_client(create_app(service=facade)).get(
+        '/quality/status',headers={'Authorization':'Bearer synthetic-read-token'})
+    assert response.status_code==200,response.text
+    assert response.json()==view
+    assert artifact_store.path.read_bytes()==before

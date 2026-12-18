@@ -1,6 +1,7 @@
 """SQLite repository for holdings and effect_apply_receipts."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 import json
@@ -19,6 +20,7 @@ from src.domain.holding_mutations import (
     HOLDING_REQUIRED_VALUE_FIELDS,
     HoldingIdentity,
     HoldingMutationConflictError,
+    HoldingMutationProofError,
     HoldingPatch,
     HoldingRepairPatch,
     HoldingTarget,
@@ -378,6 +380,49 @@ class SqliteHoldingsRepository:
     def __init__(self, conn_manager: SqliteConnectionManager) -> None:
         self._conn_manager = conn_manager
 
+    @contextmanager
+    def _batch_transaction(self):
+        failure = None
+        try:
+            with self._conn_manager.write_transaction() as conn:
+                try:
+                    yield conn
+                except Exception as exc:
+                    failure = exc
+                    raise
+        except Exception as exc:
+            # The transaction manager re-raises the original exception only
+            # after successful rollback. Commit/rollback failures stay unknown.
+            if exc is failure:
+                exc.holdings_batch_rolled_back = True
+            raise
+
+    def _prove_bulk_targets(self, conn, expected):
+        for target, overrides, record_id in expected:
+            row = conn.execute("SELECT * FROM holdings WHERE record_id = ?", (record_id,)).fetchone()
+            if row is None:
+                raise HoldingMutationProofError("SQLite holding batch final record is missing")
+            actual = _convert_raw_holdings([
+                _row_to_raw_holding_record(row, fetched_at=datetime.now(UTC))
+            ])[0]
+            if actual.record_id != record_id or HoldingIdentity.from_holding(actual) != target.identity:
+                raise HoldingMutationProofError("SQLite holding batch final identity disagrees")
+            values = holding_values(actual)
+            differences = []
+            for field_name in sorted(target.owned_fields | {"quantity", "avg_cost", "contract_multiplier"}):
+                if field_name == "quantity":
+                    matches = actual.exact_quantity == overrides.get(field_name, target.exact_quantity)
+                elif field_name == "avg_cost":
+                    matches = actual.exact_avg_cost == overrides.get(field_name, target.exact_avg_cost)
+                else:
+                    matches = values[field_name] == target.values[field_name]
+                if not matches:
+                    differences.append(field_name)
+            if differences:
+                raise HoldingMutationProofError(
+                    f"SQLite holding batch final readback disagrees: mismatched={differences}"
+                )
+
     # ========== Read helpers ==========
 
     def _raw_holdings_in_conn(
@@ -631,6 +676,7 @@ class SqliteHoldingsRepository:
         now_legacy: str,
         preloaded_by_identity: Optional[Dict[HoldingIdentity, tuple[sqlite3.Row, Holding]]] = None,
         exact_overrides: Optional[Mapping[str, Any]] = None,
+        proof_bindings: Optional[list] = None,
     ) -> Holding:
         if preloaded_by_identity is not None:
             loaded = preloaded_by_identity.get(target.identity)
@@ -798,8 +844,11 @@ class SqliteHoldingsRepository:
                 ),
             )
             sync_holding_source_timestamps(conn, record_id, now_legacy, created=True)
+        if proof_bindings is not None:
+            proof_bindings.append((target, overrides, record_id))
         row = conn.execute("SELECT * FROM holdings WHERE record_id = ?", (record_id,)).fetchone()
-        assert row is not None
+        if row is None:
+            raise HoldingMutationProofError('SQLite holding write record is missing before final proof')
         converted = _convert_raw_holdings(
             [_row_to_raw_holding_record(row, fetched_at=datetime.now(UTC))]
         )[0]
@@ -1002,7 +1051,7 @@ class SqliteHoldingsRepository:
 
         incoming_rows = [(item, canonical_holding(item)) for item in holdings]
         accounts = sorted({item.account for _, item in incoming_rows})
-        with self._conn_manager.write_transaction() as conn:
+        with self._batch_transaction() as conn:
             preloaded_by_identity: Dict[HoldingIdentity, tuple[sqlite3.Row, Holding]] = {}
             original_by_identity: Dict[HoldingIdentity, Holding] = {}
             working_by_identity: Dict[HoldingIdentity, Holding] = {}
@@ -1180,6 +1229,7 @@ class SqliteHoldingsRepository:
             now_legacy = format_holding_date(bj_now_naive())
             updated = 0
             created = 0
+            expected = []
             for target, overrides in targets:
                 self._apply_holding_target_in_tx(
                     conn,
@@ -1188,11 +1238,15 @@ class SqliteHoldingsRepository:
                     now_legacy=now_legacy,
                     preloaded_by_identity=preloaded_by_identity,
                     exact_overrides=overrides,
+                    proof_bindings=expected,
                 )
                 if target.base_record_id is not None:
                     updated += 1
                 else:
                     created += 1
+            # Check the entire final set after every write: a later row's
+            # trigger can change an earlier row after its immediate readback.
+            self._prove_bulk_targets(conn, expected)
             if updated or created:
                 bump_write_seq(conn)
             return {
