@@ -19,10 +19,15 @@ from src.reporting_utils import normalize_holding_type
 
 
 class ValuationService:
-    def __init__(self, manager: Any, storage: Any, price_fetcher=None):
+    def __init__(self, manager: Any, storage: Any, price_fetcher=None, *,
+                 option_calendar: Any = None, option_close_now_utc: Any = None,
+                 option_close_fetcher: Any = None):
         self.manager = manager
         self.storage = storage
         self.price_fetcher = price_fetcher
+        self.option_calendar = option_calendar
+        self.option_close_now_utc = option_close_now_utc
+        self.option_close_fetcher = option_close_fetcher
 
     @staticmethod
     def _price_field(price_payload: Any, key: str, default: Any = None) -> Any:
@@ -160,6 +165,9 @@ class ValuationService:
                     rates, evidence = self.price_fetcher.fx_service.fetch_exchange_rates_with_evidence()
                     if evidence["is_stale"]:
                         raise ValueError("stale option FX")
+                calendar = calendar if calendar is not None else self.option_calendar
+                option_close_now_utc = option_close_now_utc if option_close_now_utc is not None else self.option_close_now_utc
+                option_close_fetcher = option_close_fetcher if option_close_fetcher is not None else self.option_close_fetcher
                 option_kwargs = {}
                 for key, value in {"calendar": calendar, "now_utc": option_close_now_utc, "close_fetcher": option_close_fetcher}.items():
                     if value is not None:

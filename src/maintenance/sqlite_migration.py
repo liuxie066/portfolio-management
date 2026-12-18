@@ -4402,6 +4402,51 @@ def _freeze_parity_calendar(calendar: Optional[Any]) -> _FrozenParityCalendar:
     return _FrozenParityCalendar(calendar or BusinessCalendarService.from_config())
 
 
+class _FrozenParityOptionCloseFetcher:
+    """One L2 run's exact-contract history; failures never escape their request keys."""
+
+    def __init__(self, base: Any = None) -> None:
+        from src.app.nav_valuation_evidence_service import _fetch_opend_daily_closes
+
+        self._base = base if base is not None else _fetch_opend_daily_closes
+        self._rows: Dict[Any, Any] = {}
+        self._failures: Dict[Any, Exception] = {}
+        self._request_failures: Dict[Any, Exception] = {}
+
+    def __call__(self, symbols: Sequence[str], fact_date: date, *,
+                 require_exact_code: bool = False, **kwargs: Any) -> Dict[str, Any]:
+        conditions = (fact_date.isoformat(), bool(require_exact_code),
+                      _exact_json_canonical_text(kwargs))
+        requested = sorted(set(symbols))
+        request_key = (tuple(requested), conditions)
+        # A later overlapping success must not change this request's first failure.
+        if request_key in self._request_failures:
+            raise copy.copy(self._request_failures[request_key])
+        # Replay a known single-contract failure even when requested with other symbols.
+        for symbol in requested:
+            failure = self._failures.get(((symbol,), conditions))
+            if failure is not None:
+                self._request_failures[request_key] = failure
+                raise copy.copy(failure)
+        missing = [symbol for symbol in requested if (symbol, conditions) not in self._rows]
+        if missing:
+            batch_key = (tuple(missing), conditions)
+            if batch_key in self._failures:
+                self._request_failures[request_key] = self._failures[batch_key]
+                raise copy.copy(self._failures[batch_key])
+            try:
+                rows = self._base(missing, fact_date, require_exact_code=require_exact_code, **kwargs)
+            except Exception as exc:
+                self._failures[batch_key] = copy.copy(exc)
+                self._request_failures[request_key] = copy.copy(exc)
+                raise
+            for symbol in missing:
+                # Absence is cached as absence; fetch_option_closes still raises its KeyError.
+                self._rows[symbol, conditions] = copy.deepcopy(rows.get(symbol))
+        return {symbol: copy.deepcopy(self._rows[symbol, conditions])
+                for symbol in requested if self._rows[symbol, conditions] is not None}
+
+
 class _FrozenParityPriceFetcher:
     """Share one frozen price + FX snapshot across both Feishu and SQLite L2 runs."""
 
@@ -4732,6 +4777,7 @@ def verify_l2_parity(
     primary_account = target_accounts[0]
     accounts_csv = ",".join(target_accounts)
     frozen_calendar = _freeze_parity_calendar(calendar)
+    frozen_option_close_fetcher = _FrozenParityOptionCloseFetcher(option_close_fetcher)
 
     # Freeze and validate both Scenario A and Scenario B dates BEFORE executing either backend (R05).
     try:
@@ -5082,7 +5128,11 @@ def verify_l2_parity(
                 else:
                     storage = feishu_storage
                 op_store = OperationStateStore(iso_op, data_dir=iso_dir)
-                portfolio = PortfolioManager(storage, price_fetcher=frozen_price_fetcher)
+                portfolio = PortfolioManager(
+                    storage, price_fetcher=frozen_price_fetcher,
+                    option_calendar=frozen_calendar, option_close_now_utc=resolved_now_utc,
+                    option_close_fetcher=frozen_option_close_fetcher,
+                )
                 service = PortfolioService(
                     storage=storage,
                     portfolio=portfolio,
@@ -5183,7 +5233,7 @@ def verify_l2_parity(
                     default_account=primary_account,
                     calendar=frozen_calendar,
                     option_close_now_utc=resolved_now_utc,
-                    option_close_fetcher=option_close_fetcher,
+                    option_close_fetcher=frozen_option_close_fetcher,
                     holdings_preflight=holdings_preflight_factory(storage) if holdings_preflight_factory else None,
                     valuation_evidence_store=NavValuationEvidenceStore(
                         root=iso_dir / "nav_valuation_evidence"
