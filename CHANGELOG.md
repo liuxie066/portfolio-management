@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.38 - 2026-12-18
+
+- Explain missing daily and annual P&L in business shadow comparisons when both successful trials prove the same history gap, market closure or absent prior-year baseline. Keep the missing values visible without substituting zero.
+- Reject incomplete histories, conflicting evidence and fabricated values. Keep monthly P&L and other metrics strict, and exclude shadow results with exceptions from full cutover eligibility.
+
 ## 0.2.37 - 2026-12-18
 
 - Limit scheduled daily NAV and resume jobs to LX and SY. Daily jobs and business parity use `nav.accounts` (default `lx,sy`) while HB history remains available for queries, backup and recovery.
