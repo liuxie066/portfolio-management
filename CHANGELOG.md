@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.36 - 2026-12-18
+
+- Reduce repeated OpenD option history requests during dual-backend parity checks by sharing closing prices across HTTP and NAV calculations within each run. Preserve the first request failure even when overlapping contracts later succeed.
+
 ## 0.2.35 - 2026-12-18
 
 - Preserve exact `avg_cost` precision end-to-end across holdings, snapshots, Futu balance sync, and reconciliation with fail-closed client wire round-trip and fresh-readback checks.
