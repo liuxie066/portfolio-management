@@ -431,6 +431,12 @@ def test_equal_invalid_two_backend_metrics_do_not_pass_gate(tmp_path, monkeypatc
                 assert all(value is not None for value in record.values())
                 row['nav_record'] = record
                 record[field] = value
+                if valid:  # A legitimate finite zero must agree across same-trial duplicate sources.
+                    row['nav_result'][field] = value
+                    row['report'][field] = value
+                    latest = row.get('nav_snapshot', {}).get('latest', {})
+                    if latest.get('date') == row['date'] and field in latest:
+                        latest[field] = value
         return result
     monkeypatch.setattr(DailyNavJobService, 'run', inject)
     result = migration.run_parity_check(sqlite_path=path, feishu_storage=storage,

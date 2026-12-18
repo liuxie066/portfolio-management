@@ -235,6 +235,54 @@ confirmation row-count invariant: both isolated copies independently retain the
 common seed's full `COUNT(*)`, including historical accounts. A change in either
 copy fails shadow parity without evaluating HB foreign-currency business facts.
 
+#### Proved null metrics in business Scenario B
+
+`nav_null_exceptions` records two independently proved exceptions without changing
+formal NAV calculations or substituting zero. Both backends must complete the
+same account/date dry-run, explicitly return the relevant `nav_result` key as
+`null`, and contain no contradictory same-trial sources. Other mandatory metrics,
+HTTP cases, coverage, differences and failure diagnostics remain strict. These
+additional historical proofs qualify null permissions; ordinary non-null strict
+comparisons retain their existing historical requirements.
+
+- `pnl`: the actual latest pre-target NAV is unique, final and valid on both
+  sides, dates and exact values agree, and the formal calculation produces null
+  for a gap of more than one natural day. Frozen calendar evidence lists missing
+  business dates and closed dates separately (`history_gap` versus
+  `normal_market_closure`). The A date and a report's later history read are not
+  substitutes for that actual calculation baseline.
+- `ytd_pnl`: the complete actual history contains no row anywhere in the previous
+  natural year, and the formal previous-year-end selection and annual PNL rule
+  both produce null. A prior-year row on any date is an annual baseline; a bad,
+  non-final or incomplete existing row cannot masquerade as absence. A current-year
+  first row may still anchor `ytd_nav_change`, which remains mandatory, but never
+  substitutes for the annual PNL baseline. Missing monthly PNL is not waived.
+
+The trial's actual model and calculation inputs are observed only on its isolated
+portfolio instance. Before any numeric fast path, one matching formal calculation
+must explicitly supply both `exact_decimals` keys. For each metric, its formal
+output, exact value, model and same-trial result sources must agree on null status.
+A common model conversion cannot replace a formal null with zero or another
+number; genuine numeric zero remains valid. A refusal also removes complete-cutover
+coverage and leaves the actual exported shadow file ineligible.
+Official per-account duplicate audits certify full row counts;
+actual input count, unique dates, exact projected history, account and baseline
+must agree. Equal truncated lists alone do not establish missing annual history.
+`nav_null_refusals` preserves failures of these proofs. No live NAV workflow or
+history is changed. Daily and annual permissions are evaluated independently.
+
+Any use of either exception remains business-only, even if the stored portfolio
+contains only the two selected accounts. Combined shadow output is bound as
+ineligible while L2 is pending; after verification its binding contains the null
+annotations and remains ineligible for complete cutover. Only an ordinary strict
+successful run without exceptions can retain its previous full-storage qualifier.
+Standalone shadow and the existing independent full-storage/T0 protections are
+unchanged. CLI parity commands forward these annotations and coverage flags. A local
+LX/SY-only integrity claim must use a newly constructed two-account sample (or
+explicitly compare only those accounts); the unscoped L1 tool does not become an
+account-filtered check. Existing full-storage backup/restore and mandatory gates
+remain unchanged.
+
 Full import, L1, integrity checks, consistent backup and empty-directory restore
 retain **all** history, including HB. `coverage.complete_business_parity` identifies
 all configured business accounts; a single-account run is a `partial_diagnostic`.

@@ -3706,6 +3706,7 @@ def run_shadow_workflow_parity(
     data_dir: Optional[Path | str] = None,
     calendar: Optional[BusinessCalendarService] = None,
     accounts: Optional[Sequence[str]] = None,
+    _l2_pending: bool = False,
     out_sqlite_shadow_effects_path: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """Phase 1(3): Same-starting-point isolated dual-backend shadow scan & FX confirmation parity."""
@@ -3925,7 +3926,8 @@ def run_shadow_workflow_parity(
             binding_payload = {
                 "binding_version": SHADOW_BINDING_VERSION,
                 "business_accounts": target_accounts,
-                "complete_account_scope": set(target_accounts) == set(_sqlite_account_ids(resolved_sqlite)),
+                "complete_account_scope": not _l2_pending and set(target_accounts) == set(_sqlite_account_ids(resolved_sqlite)),
+                "l2_verification_pending": _l2_pending,
                 "portfolio_database_id": seed_portfolio_digests["portfolio_database_id"],
                 "import_manifest_sha256": seed_portfolio_digests["import_manifest_sha256"],
                 "cash_flow_digest": seed_portfolio_digests["cash_flow_digest"],
@@ -4869,6 +4871,8 @@ def verify_l2_parity(
     futu_sync_service_factory: Optional[Callable[[Any, str], Any]] = None,
 ) -> Dict[str, Any]:
     """Phase 2 L2: Isolated 13-route OM V1 HTTP parity + dual-scenario daily-job dry-run parity."""
+    from src.maintenance.parity_nav_nulls import ParityNavTrial, assess_nav_nulls
+
     target_accounts = resolve_nav_accounts(accounts)
     from fastapi.testclient import TestClient
     from src.app.daily_nav_job_service import DailyNavJobService
@@ -5399,13 +5403,14 @@ def verify_l2_parity(
                 }
 
                 # Scenario B MUST run as a genuine open business day without forcing non-business days (R05).
-                res_b = job.run(
-                    accounts=target_accounts,
-                    nav_date=validated_calculable_nav_date,
-                    dry_run=True,
-                    confirm=False,
-                    force_non_business_day=False,
-                )
+                with ParityNavTrial(portfolio) as trial:
+                    res_b = job.run(
+                        accounts=target_accounts,
+                        nav_date=validated_calculable_nav_date,
+                        dry_run=True,
+                        confirm=False,
+                        force_non_business_day=False,
+                    )
                 nav_scenarios["scenario_b_calculable_day"] = {
                     "success": res_b.get("success"),
                     "status": res_b.get("status"),
@@ -5422,9 +5427,15 @@ def verify_l2_parity(
                     "scenario_b": [_extract_sanitized_nav_diagnostic(item) for item in res_b.get("items", [])],
                 }
                 backend_outputs[backend_name] = {
+                    "raw_b": res_b,
+                    "trial": trial,
                     "routes": route_results,
                     "nav_scenarios": nav_scenarios,
                 }
+
+    null_permissions, null_exceptions, null_refusals = assess_nav_nulls(
+        backend_outputs, target_accounts, validated_calculable_nav_date, frozen_calendar,
+    )
 
     # Diff all 13 HTTP routes with strict expected status, header & semantic assertions (v7 §5.1).
     route_diffs: List[Dict[str, Any]] = []
@@ -5540,6 +5551,8 @@ def verify_l2_parity(
     f_nav = backend_outputs["feishu"]["nav_scenarios"]
     s_nav = backend_outputs["sqlite"]["nav_scenarios"]
     expected_account_set = set(target_accounts)
+    for refusal in null_refusals:
+        nav_diffs.append({"scenario": "scenario_b_calculable_day", **refusal})
 
     fa = f_nav.get("scenario_a_existing_final")
     sa = s_nav.get("scenario_a_existing_final")
@@ -5592,14 +5605,14 @@ def verify_l2_parity(
                 "reason": f"expected accounts {sorted(expected_account_set)}, got {sorted(actual_accounts)}",
             })
         for item in items:
-            if item.get("success") is not True or item.get("status") == "skipped_existing_nav":
+            if item.get("success") is not True or item.get("status") != "dry_run" or item.get("date") != validated_calculable_nav_date:
                 nav_diffs.append({
                     "scenario": "scenario_b_calculable_day",
                     "backend": label,
                     "reason": "account did not calculate non-skipped NAV successfully",
                     "item": item,
                 })
-            elif any(item.get(m) is None for m in ("total_value", "nav", "shares", "share_change", "mtd_nav_change", "ytd_nav_change", "pnl", "mtd_pnl", "ytd_pnl", "snapshot_plan_digest")):
+            elif any(item.get(m) is None and m not in null_permissions.get(item.get("account"), set()) for m in ("total_value", "nav", "shares", "share_change", "mtd_nav_change", "ytd_nav_change", "pnl", "mtd_pnl", "ytd_pnl", "snapshot_plan_digest")):
                 nav_diffs.append({
                     "scenario": "scenario_b_calculable_day",
                     "backend": label,
@@ -5628,12 +5641,34 @@ def verify_l2_parity(
         "nav_diff_count": len(nav_diffs),
         "nav_diffs": nav_diffs,
         "nav_precheck": nav_precheck,
+        "nav_null_exceptions": null_exceptions,
+        "nav_null_refusals": null_refusals,
         "nav_diagnostics": nav_diagnostics,
         "nav_scenarios": {
             "feishu": f_nav,
             "sqlite": s_nav,
         },
     }
+
+
+def _bind_combined_shadow_result(path: Path, *, eligible: bool, null_exceptions: list) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        with conn:
+            meta = dict(conn.execute("SELECT key,value FROM effect_meta"))
+            raw = meta["shadow_binding_json"]
+            if hashlib.sha256(raw.encode()).hexdigest() != meta["shadow_binding_sha256"]:
+                raise MigrationError("shadow binding changed before L2 completion", code="STALE_SHADOW_EFFECTS_DB")
+            binding = json.loads(raw)
+            binding.update(complete_account_scope=eligible, l2_verification_pending=False,
+                           nav_null_exceptions=null_exceptions)
+            serialized = _canonical_json(binding)
+            conn.executemany("UPDATE effect_meta SET value=? WHERE key=?", [
+                (serialized, "shadow_binding_json"),
+                (hashlib.sha256(serialized.encode()).hexdigest(), "shadow_binding_sha256"),
+            ])
+    finally:
+        conn.close()
 
 
 def run_parity_check(
@@ -5707,6 +5742,7 @@ def run_parity_check(
             data_dir=resolved_data,
             calendar=shared_calendar,
             accounts=resolved_accounts,
+            _l2_pending=include_l2,
             out_sqlite_shadow_effects_path=out_sqlite_shadow_effects_path,
         )
 
@@ -5736,10 +5772,20 @@ def run_parity_check(
     if include_l2:
         all_ok = all_ok and (result["l2"] is not None and bool(result["l2"]["ok"]))
 
+    null_exceptions = (result.get("l2") or {}).get("nav_null_exceptions", [])
+    null_refusals = (result.get("l2") or {}).get("nav_null_refusals", [])
     business_complete = business_requested and set(resolved_accounts) == set(nav_accounts())
     full_storage_scope = set(resolved_accounts) == set(_sqlite_account_ids(Path(sqlite_path)))
     if mode == "full_parity":
         mode = ("full_parity" if full_storage_scope else "business_parity") if business_complete else "partial_diagnostic"
+    if (null_exceptions or null_refusals) and mode == "full_parity":
+        mode = "business_parity"
+    if include_l2 and result.get("shadow") and result["shadow"].get("shadow_effects_path"):
+        _bind_combined_shadow_result(
+            Path(result["shadow"]["shadow_effects_path"]),
+            eligible=bool(all_ok and full_storage_scope and business_complete and not null_exceptions),
+            null_exceptions=null_exceptions,
+        )
     result["accounts"] = resolved_accounts
     result["mode"] = mode
     result["coverage"] = {
@@ -5751,7 +5797,9 @@ def run_parity_check(
         "shadow": result["shadow"] is not None,
         "l2": result["l2"] is not None,
         "complete_cutover_parity": bool(
-            full_storage_scope
+            not null_exceptions
+            and not null_refusals
+            and full_storage_scope
             and business_complete
             and from_export_dir is None
             and include_shadow
