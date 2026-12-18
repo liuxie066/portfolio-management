@@ -36,7 +36,10 @@ from src.app.cash_flow_effect_store import (
     compute_effect_source_hash,
 )
 from src.app.compensation_service import CompensationService
-from src.app.futu_sync_evidence import FutuSyncEvidenceStore, futu_holdings_digest
+from src.app.futu_sync_evidence import (
+    FUTU_HOLDINGS_DIGEST_VERSION, FutuSyncEvidenceStore,
+    futu_holdings_digest, futu_holdings_digest_legacy_v2,
+)
 from src.app.operation_state_store import OperationStateStore
 from src.domain.cash_flow_contracts import CompletedCashFlowFacts
 from src.models import AssetType, Holding, NAVHistory
@@ -106,7 +109,7 @@ def extracted_release_runtime(tmp_path_factory) -> Path:
     return runtime
 
 
-def _seed_live_sqlite_runtime(data_dir: Path, mmf_dir: Path) -> dict[str, str]:
+def _seed_live_sqlite_runtime(data_dir: Path, mmf_dir: Path, *, legacy_v2=False) -> dict[str, str]:
     init_res = init_sqlite_storage(
         cutover_date="2026-01-01",
         data_dir=data_dir,
@@ -263,11 +266,15 @@ def _seed_live_sqlite_runtime(data_dir: Path, mmf_dir: Path) -> dict[str, str]:
     op_store.accept_futu_refresh(account="lx", request_id="cross-window-req-001")
 
     futu_store = FutuSyncEvidenceStore(root=data_dir / "futu_sync_receipts")
-    digest = futu_holdings_digest(storage.get_holdings_fresh(account="lx"))
+    # The fixture packages a temporary commit of the CURRENT working tree.
+    # Exercise its current v3 receipt as well as explicit historical v2 recovery.
+    digest_fn = futu_holdings_digest_legacy_v2 if legacy_v2 else futu_holdings_digest
+    digest = digest_fn(storage.get_holdings_fresh(account="lx"))
     futu_store.save(
         "lx",
         "sync-drill-1",
-        {"success": True, "account": "lx", "holdings_digest": digest},
+        {"success": True, "account": "lx", "holdings_digest": digest,
+         "holdings_digest_version": 'pm.futu_holdings_digest.v2' if legacy_v2 else FUTU_HOLDINGS_DIGEST_VERSION},
     )
 
     comp = CompensationService(
@@ -480,9 +487,11 @@ def _verify_and_restore_bundle_to_empty_dir(
     }
 
 
+@pytest.mark.parametrize('legacy_v2', [False, True], ids=['current_v3', 'historical_v2'])
 def test_release_package_full_empty_dir_recovery_drill_with_mmf_and_cross_window_request(
     extracted_release_runtime: Path,
     tmp_path: Path,
+    legacy_v2: bool,
 ):
     """Run end-to-end maintenance & online backup + tamper checks + independent empty-dir restores."""
     runtime = extracted_release_runtime
@@ -509,7 +518,10 @@ def test_release_package_full_empty_dir_recovery_drill_with_mmf_and_cross_window
     )
     config_file.chmod(0o600)
 
-    seeded = _seed_live_sqlite_runtime(source_data, mmf_dir)
+    seeded = _seed_live_sqlite_runtime(source_data, mmf_dir, legacy_v2=legacy_v2)
+    seeded_receipt = FutuSyncEvidenceStore(source_data / 'futu_sync_receipts').latest('lx')
+    assert seeded_receipt['holdings_digest_version'] == (
+        'pm.futu_holdings_digest.v2' if legacy_v2 else FUTU_HOLDINGS_DIGEST_VERSION)
     launcher = tmp_path / "pm-runtime"
     _write_runtime_pm_launcher(launcher, runtime, config_file)
 

@@ -19,7 +19,9 @@ and quantity is the current RMB pending value, not a cumulative cash flow.
 No new table or select option is needed. See [valuation rules](valuation.md#futu-pending-assets).
 
 Holdings, holding snapshots, and Futu position synchronization retain the
-original exact `avg_cost` throughout persistence, digests, and reconciliation.
+chosen exact `avg_cost` throughout persistence, digests, and reconciliation.
+The narrow Futu source exception described below retains original observations
+separately and does not relax readback equality.
 Feishu writes require a per-value lossless float-wire round trip; fresh
 readback verifies exact values and fails closed on server-side truncation.
 This does not establish the live Feishu server's precision limit.
@@ -397,3 +399,11 @@ Together with local evidence directories (`futu_sync_receipts/`,
 `nav_valuation_evidence/`, `compensation_tasks.jsonl`) and optional external
 `FUTU_MMF_FUNDING_DIR` manifests, these three SQLite databases form the
 consistent recovery set captured by `pm storage backup --mode consistent-recovery`.
+
+Futu's narrowly authorized native-float source exception may choose an existing
+exact cost before diffing when the full identity and five zero-activity checks
+hold. Original observations are retained; this is not a persistence/readback
+tolerance. See [the operating boundary](runbook.md#futu-native-float-adjacent-cost-exception).
+SQLite bulk writes verify final exact targets before commit. Futu holdings digest
+v3 includes canonical exact costs; historical v1/v2 verification does not constitute
+a new cost proof. No numeric field, scale limit or table schema is changed.

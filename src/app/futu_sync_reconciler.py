@@ -21,6 +21,7 @@ _POSITION_TYPES = {
     AssetType.CN_FUND,
     AssetType.HK_FUND,
     AssetType.US_FUND,
+    AssetType.OPTION,
 }
 _AGGREGATE_CASH_DATASET = "pm.cash_aggregate"
 
@@ -114,11 +115,14 @@ class FutuSyncReconciler:
             item.asset_id: item
             for item in positions
             if (item.broker or "") == broker and item.asset_type in _POSITION_TYPES
+            and (item.asset_type != AssetType.OPTION
+                 or item.asset_id in {p.asset_id for p in snapshot.positions}
+                 or item.asset_id.split('.', 1)[0] in getattr(snapshot, 'complete_option_markets', ()))
         }
         expected_positions = {
             item.asset_id: item
             for item in snapshot.positions
-            if item.security_type in {"STOCK", "ETF"}
+            if item.security_type in {"STOCK", "ETF", "DRVT", "OPTION"}
         }
         quantity_diff: list[dict[str, Any]] = []
         cost_diff: list[dict[str, Any]] = []
@@ -132,6 +136,8 @@ class FutuSyncReconciler:
                 expected_quantity = exact_quantity if exact_quantity is not None else Decimal("0")
             else:
                 expected_quantity = _decimal(expected.quantity)
+            if expected is not None and getattr(expected, 'position_side', None) == 'SHORT':
+                expected_quantity = -abs(expected_quantity)
             if stored is None:
                 actual_quantity = Decimal("0")
             elif hasattr(stored, "exact_quantity"):

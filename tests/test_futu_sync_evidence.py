@@ -237,6 +237,7 @@ def test_formal_nav_uses_matching_morning_futu_readback(tmp_path, monkeypatch):
         }},
         "success": True,
         "holdings_digest": futu_holdings_digest(holdings),
+        "holdings_digest_version": "pm.futu_holdings_digest.v3",
         "cash_write": {
             "observed_at_utc": "2026-11-19T00:10:01+00:00",
             "cash_read_started_at": "2026-11-19T00:10:00+00:00",
@@ -248,6 +249,18 @@ def test_formal_nav_uses_matching_morning_futu_readback(tmp_path, monkeypatch):
     assert store.require_nav_capture("lx", nav_date, holdings) == sync["cash_write"]
 
     import pytest
+
+    from src.app.futu_sync_evidence import futu_holdings_digest_legacy_v2
+    for version in (None, 'pm.futu_holdings_digest.v2', 'unknown'):
+        legacy = dict(sync, holdings_digest=futu_holdings_digest_legacy_v2(holdings))
+        if version is None:
+            legacy.pop('holdings_digest_version')
+        else:
+            legacy['holdings_digest_version'] = version
+        store.save('lx', 'historical', legacy)
+        with pytest.raises(ValueError, match='do not match'):
+            store.require_nav_capture('lx', nav_date, holdings)
+    store.save('lx', 'current', sync)
 
     with pytest.raises(ValueError, match="do not match"):
         store.require_nav_capture("lx", nav_date, [])
@@ -292,6 +305,7 @@ def test_nav_capture_survives_option_freeze_and_rejects_multiplier_drift(tmp_pat
             "pm.pending_asset": {"status": "trusted"}, "pm.total_assets": {"status": "trusted"},
         }},
         "cash_write": proof, "holdings_digest": futu_holdings_digest([option, cash]),
+        "holdings_digest_version": "pm.futu_holdings_digest.v3",
     })
 
     frozen_cash = FrozenHoldingRow.from_holding(cash)

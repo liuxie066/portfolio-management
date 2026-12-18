@@ -11,7 +11,7 @@ import uuid
 from typing import Any, Dict, Optional, Protocol, Sequence
 
 from src import config
-from src.domain.holding_mutations import HoldingMutationConflictError
+from src.domain.holding_mutations import HoldingMutationConflictError, holding_state_digest
 from src.domain.holdings import (
     ProviderNumericFact,
     ProviderValueState,
@@ -36,6 +36,7 @@ from .futu_sync_evidence import (
     futu_holdings_digest,
 )
 from .futu_sync_reconciler import FutuSyncReconciler
+from .futu_cost_basis import AdoptedPosition, CostDecisionSnapshot, FutuPositionProofError, FutuPositionTarget, adopt_position, can_adopt_cost
 
 
 @dataclass(frozen=True)
@@ -80,6 +81,9 @@ class FutuPositionSnapshot:
     raw_code: str = ""
     currency_explicit: bool = True
     contract_multiplier: Optional[int] = None
+    trade_activity: dict[str, Any] = field(default_factory=dict)
+    # Explicit reliable application-source signal; not an OpenD SDK field.
+    known_cost_adjustment: bool = False
     quantity_fact: ProviderNumericFact = field(init=False, repr=False)
     average_cost_fact: ProviderNumericFact = field(init=False, repr=False)
     currency_valid: bool = field(init=False, repr=False)
@@ -638,6 +642,9 @@ class FutuOpenApiBalanceProvider:
             raw_code=raw_code,
             currency_explicit=currency_explicit,
             contract_multiplier=contract_multiplier,
+            trade_activity={key: row[key] for key in (
+                'today_buy_qty', 'today_sell_qty', 'today_buy_val', 'today_sell_val', 'today_trd_val'
+            ) if key in row},
         )
 
     def _open_trade_context(self, futu_sdk: Any) -> Any:
@@ -842,15 +849,20 @@ class FutuBalanceSyncService:
                 return failure
 
             try:
+                snapshot = self._resolve_position_costs(snapshot, account=account, broker=broker)
+                exact_targets: list[FutuPositionTarget] = []
                 items, replacements = self._build_position_diff(
                     snapshot.positions,
                     account=account,
                     broker=broker,
                     allow_empty_stock_snapshot=allow_empty_stock_snapshot,
                     option_markets=snapshot.complete_option_markets,
+                    exact_targets=exact_targets,
                 )
             except Exception as exc:
                 failure = self._failure(account, broker, dry_run, str(exc))
+                if isinstance(exc, HoldingMutationConflictError):
+                    failure.update(conflict=True, conflict_code='HOLDING_MUTATION_CONFLICT')
                 if snapshot.source == "futu-openapi" and not dry_run:
                     return self._persist_failed_attempt(
                         failure,
@@ -890,9 +902,13 @@ class FutuBalanceSyncService:
                 "securities_cash": {"status": "pending", "partial_write_possible": False},
                 "fund_mmf": {"status": "pending", "partial_write_possible": False},
             }
+            position_read_started = False
             try:
                 if not dry_run and replacements:
                     self.storage.upsert_holdings_bulk(replacements, mode="replace")
+                if not dry_run and snapshot.source == 'futu-openapi':
+                    position_read_started = True
+                    self._verify_position_costs(exact_targets, account=account, broker=broker)
                 stages["positions"]["status"] = "succeeded"
 
                 write_stage = "cash_mmf"
@@ -943,6 +959,13 @@ class FutuBalanceSyncService:
                     "positions": [item.__dict__ for item in items],
                     "summary": summary,
                 })
+                if getattr(exc, 'field', None) == 'avg_cost':
+                    failure['error'] = f"{getattr(exc, 'code', 'INVALID_COST')}: avg_cost violates the exact numeric domain"
+                if (write_stage == "positions" and getattr(self.storage, 'backend_name', None) == 'sqlite'
+                        and getattr(exc, 'holdings_batch_rolled_back', False)):
+                    failure['positions_transaction_rolled_back'] = True
+                    failure['partial_write_possible'] = False
+                    stages['positions']['rollback_confirmed'] = True
                 if isinstance(exc, HoldingMutationConflictError):
                     failure["conflict"] = True
                     failure["conflict_code"] = (
@@ -953,6 +976,8 @@ class FutuBalanceSyncService:
                     if write_stage == "positions":
                         failure["partial_write_possible"] = False
                 self._attach_reconciliation(snapshot, failure, account=account, broker=broker)
+                self._record_position_proof_failure(
+                    exc, failure, unavailable=write_stage == 'positions' and position_read_started)
                 return self._persist_receipt_if_required(snapshot, failure)
 
             stages["securities_cash"] = dict(cash_result["stages"]["securities_cash"])
@@ -982,8 +1007,11 @@ class FutuBalanceSyncService:
                 result["write_stage"] = "cash_mmf"
             self._attach_reconciliation(snapshot, result, account=account, broker=broker)
             if result["success"] and snapshot.source == "futu-openapi" and not dry_run:
+                position_proof_complete = False
                 try:
                     fresh = self.storage.get_holdings_fresh(account=account, include_empty=True)
+                    self._verify_position_costs(exact_targets, account=account, broker=broker, fresh=fresh)
+                    position_proof_complete = True
                     actual = {holding.asset_id: holding for holding in fresh if holding.broker == broker}
                     proof = self.evidence_store.cash_write(account)
                     stored_cash = actual.get(CASH_ASSET_ID)
@@ -1002,17 +1030,12 @@ class FutuBalanceSyncService:
                             or stored_pending.currency != "CNY"
                             or stored_pending.quantity != self.quantize_money(snapshot.pending_asset)):
                         raise ValueError("Futu pending_asset readback mismatch")
-                    for item in items:
-                        row = actual.get(item.asset_id)
-                        if (row.quantity if row else 0) != item.target_quantity:
-                            raise ValueError(f"Futu position readback mismatch: {item.asset_id}")
-                    for replacement in replacements:
-                        row = actual.get(replacement.asset_id)
-                        if row is None or row.contract_multiplier != replacement.contract_multiplier:
-                            raise ValueError(f"Futu option multiplier readback mismatch: {replacement.asset_id}")
                     result["holdings_digest"] = futu_holdings_digest(fresh)
                 except Exception as exc:
                     result.update(success=False, quality_status="untrusted", error=str(exc), partial_write_possible=True)
+                    result['write_stage'] = 'final_readback'
+                    result['stages']['final_readback'] = dict(status='failed', partial_write_possible=True)
+                    self._record_position_proof_failure(exc, result, unavailable=not position_proof_complete)
             return self._persist_receipt_if_required(snapshot, result)
 
     @staticmethod
@@ -1189,6 +1212,7 @@ class FutuBalanceSyncService:
         }
 
     def _persist_receipt_if_required(self, snapshot: Any, result: dict[str, Any]) -> dict[str, Any]:
+        result['cost_basis_exception_count'] = len(getattr(snapshot, 'cost_basis_decisions', ()))
         if snapshot.source != "futu-openapi" or result.get("dry_run"):
             return result
         receipt = {
@@ -1203,6 +1227,8 @@ class FutuBalanceSyncService:
             "reconciliation": result.get("reconciliation"),
             "cash_write": self.evidence_store.cash_write(result["account"]),
             "holdings_digest": result.get("holdings_digest"),
+            "positions_transaction_rolled_back": result.get('positions_transaction_rolled_back', False),
+            "cost_basis_decisions": list(getattr(snapshot, 'cost_basis_decisions', ())),
             **(
                 {"holdings_digest_version": FUTU_HOLDINGS_DIGEST_VERSION}
                 if result.get("holdings_digest")
@@ -1212,10 +1238,15 @@ class FutuBalanceSyncService:
         try:
             refs = self.evidence_store.save(result["account"], result["sync_run_id"], receipt)
         except Exception:
+            was_successful = result.get('success')
             result["success"] = False
+            result['partial_write_possible'] = not result.get('dry_run', True) and not result.get('positions_transaction_rolled_back', False)
             result["quality_status"] = "untrusted"
             result["receipt_persisted"] = False
             result["receipt_reason_code"] = "SYNC_RECEIPT_PERSIST_FAILED"
+            if was_successful:
+                result['write_stage'] = 'receipt'
+                result.setdefault('stages', {})['receipt'] = dict(status='failed', partial_write_possible=True)
             return result
         result["receipt_persisted"] = True
         result["receipt_refs"] = refs
@@ -1249,6 +1280,7 @@ class FutuBalanceSyncService:
         snapshot: Any | None = None,
         stages: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        result['cost_basis_exception_count'] = len(getattr(snapshot, 'cost_basis_decisions', ()))
         attempted_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         if snapshot is not None:
             try:
@@ -1280,6 +1312,7 @@ class FutuBalanceSyncService:
             "success": False,
             "partial_write_possible": False,
             "reconciliation": None,
+            "cost_basis_decisions": list(getattr(snapshot, 'cost_basis_decisions', ())),
             "failure": {
                 "reason_code": reason_code,
                 "phase": phase,
@@ -1329,6 +1362,11 @@ class FutuBalanceSyncService:
                 "reason_code": "REPOSITORY_READBACK_FAILED",
                 "datasets": {},
             }
+        adopted = {item['asset_id'] for item in getattr(snapshot, 'cost_basis_decisions', ())}
+        for difference in ((reconcile.get('datasets') or {}).get('pm.cost_basis') or {}).get('differences', ()):
+            if (difference.get('identity') or {}).get('asset_id') in adopted:
+                difference.pop('actual', None)
+                difference.pop('requested', None)
         result["reconciliation"] = reconcile
         if reconcile["status"] != "trusted":
             result["quality_status"] = reconcile["status"]
@@ -1339,7 +1377,13 @@ class FutuBalanceSyncService:
                 if dataset_id != "pm.cash_aggregate" or result.get("stages", {}).get("securities_cash", {}).get("mode") == "writeback"
             )
             if replica_untrusted or not datasets:
+                was_successful = result.get('success')
                 result["success"] = False
+                if was_successful:
+                    result['write_stage'] = 'reconciliation'
+                    result.setdefault('stages', {})['reconciliation'] = dict(status='failed', partial_write_possible=True)
+                if not result.get('positions_transaction_rolled_back') and not result.get('conflict'):
+                    result['partial_write_possible'] = not result.get('dry_run', True)
 
     @staticmethod
     def _validate_authoritative_balances(snapshot: Any) -> None:
@@ -1517,6 +1561,7 @@ class FutuBalanceSyncService:
 
     @staticmethod
     def _snapshot_payload_sha256(snapshot: Any) -> str:
+        snapshot = getattr(snapshot, 'raw_snapshot', snapshot)
         positions = [
             {
                 "asset_id": str(item.asset_id),
@@ -1530,6 +1575,7 @@ class FutuBalanceSyncService:
                 "currency_valid": item.currency_valid,
                 "market": str(item.market),
                 "position_side": str(item.position_side),
+                "trade_activity": {key: str(value) for key, value in sorted(item.trade_activity.items())},
             }
             for item in getattr(snapshot, "positions", ())
         ]
@@ -1567,6 +1613,86 @@ class FutuBalanceSyncService:
         )
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
+    def _resolve_position_costs(self, snapshot, *, account, broker):
+        if snapshot.source != 'futu-openapi':
+            return snapshot
+        fresh = self.storage.get_holdings_fresh(account=account, include_empty=True)
+        existing = {}
+        for row in fresh:
+            if row.account != account or row.broker != broker:
+                continue
+            if row.asset_id in existing:
+                raise ValueError('duplicate existing Futu holding')
+            existing[row.asset_id] = row
+        positions, decisions = [], []
+        for position in snapshot.positions:
+            current = existing.get(position.asset_id)
+            if (position.security_type in self.ELIGIBLE_SECURITY_TYPES
+                    and current is not None and can_adopt_cost(
+                    position, current, account=account, broker=broker,
+                    descriptor=_target_descriptor(position))):
+                positions.append(adopt_position(position, current))
+                decisions.append(dict(
+                    account=account, broker=broker, asset_id=position.asset_id,
+                    observed_cost=canonical_holding_number(position.exact_average_cost),
+                    adopted_cost=canonical_holding_number(current.exact_avg_cost),
+                    reason='native_float_adjacent_no_observed_activity',
+                    baseline_record_id=current.record_id,
+                    baseline_digest=holding_state_digest(current),
+                    activity={key: str(value) for key, value in position.trade_activity.items()},
+                ))
+            else:
+                positions.append(position)
+        return CostDecisionSnapshot(snapshot, tuple(positions), tuple(decisions))
+
+    def _verify_position_costs(self, targets, *, account, broker, fresh=None):
+        if fresh is None:
+            fresh = self.storage.get_holdings_fresh(account=account, include_empty=True)
+        actual = {row.asset_id: row for row in fresh if row.account == account and row.broker == broker}
+        differences = []
+        all_fields = set()
+        for target in targets:
+            row = actual.get(target.asset_id)
+            if row is None and target.allow_missing:
+                continue
+            fields = set()
+            if row is None or row.exact_quantity != target.quantity:
+                fields.add('quantity')
+            if row is None or row.exact_avg_cost != target.avg_cost:
+                fields.add('avg_cost')
+            if row is None or row.contract_multiplier != target.contract_multiplier:
+                fields.add('contract_multiplier')
+            if (row is None or row.account != target.account or row.broker != target.broker
+                    or row.asset_type != target.asset_type or row.currency != target.currency
+                    or (target.record_id is not None and row.record_id != target.record_id)):
+                fields.add('identity')
+            if fields:
+                differences.append(dict(asset_id=target.asset_id, fields=sorted(fields)))
+                all_fields.update(fields)
+        if differences:
+            raise FutuPositionProofError(all_fields, differences)
+
+    @staticmethod
+    def _record_position_proof_failure(exc, result, *, unavailable=False):
+        if not isinstance(exc, FutuPositionProofError):
+            if unavailable:
+                reconciliation = result.setdefault('reconciliation', {})
+                reconciliation['status'] = result['quality_status'] = 'unavailable'
+                datasets = reconciliation.setdefault('datasets', {})
+                for key in ('pm.holdings_quantity', 'pm.cost_basis'):
+                    datasets[key] = dict(status='unavailable', reason_code='FINAL_POSITION_PROOF_UNAVAILABLE',
+                                         diff_count=0, diff_subjects=[])
+            return
+        datasets = result.setdefault('reconciliation', {}).setdefault('datasets', {})
+        result['reconciliation']['status'] = 'untrusted'
+        for fields, dataset in (({'avg_cost', 'identity'}, 'pm.cost_basis'),
+                                 ({'quantity', 'contract_multiplier', 'identity'}, 'pm.holdings_quantity')):
+            if fields & exc.fields:
+                subjects = sorted({item['asset_id'] for item in exc.differences if fields & set(item['fields'])})
+                datasets[dataset] = dict(status='untrusted', reason_code='FINAL_EXACT_READBACK_MISMATCH',
+                                         diff_count=len(subjects), diff_subjects=subjects,
+                                         differences=[item for item in exc.differences if fields & set(item['fields'])])
+
     def _build_position_diff(
         self,
         positions: Sequence[FutuPositionSnapshot],
@@ -1575,6 +1701,7 @@ class FutuBalanceSyncService:
         broker: str,
         allow_empty_stock_snapshot: bool,
         option_markets: frozenset[str] = frozenset(),
+        exact_targets: Optional[list[FutuPositionTarget]] = None,
     ) -> tuple[list[FutuHoldingSyncItem], list[Holding]]:
         eligible: dict[str, FutuPositionSnapshot] = {}
         for position in positions:
@@ -1612,6 +1739,10 @@ class FutuBalanceSyncService:
         replacements: list[Holding] = []
 
         def append_item(asset_id: str, current: Optional[Holding], target: Optional[FutuPositionSnapshot]) -> None:
+            if isinstance(target, AdoptedPosition) and (
+                    current is None or current.record_id != target.baseline_record_id
+                    or holding_state_digest(current) != target.baseline_digest):
+                raise HoldingMutationConflictError('Futu adopted cost baseline changed')
             current_exact_quantity = current.exact_quantity if current is not None else Decimal("0")
             target_exact_quantity = target.exact_quantity if target is not None and target.exact_quantity is not None else Decimal("0")
             if target is not None and target.security_type in OPTION_SECURITY_TYPES and target.position_side == "SHORT":
@@ -1673,6 +1804,13 @@ class FutuBalanceSyncService:
                 else:
                     security_type = "ETF" if current.asset_type == AssetType.EXCHANGE_FUND else "STOCK"
 
+            if exact_targets is not None:
+                exact_targets.append(FutuPositionTarget(
+                    asset_id=asset_id, account=account, broker=broker, asset_type=asset_type,
+                    currency=currency, quantity=target_exact_quantity, avg_cost=target_exact_cost,
+                    contract_multiplier=multiplier, record_id=current.record_id if current else None,
+                    allow_missing=current is None and target_exact_quantity == 0,
+                ))
             items.append(FutuHoldingSyncItem(
                 asset_id=asset_id,
                 asset_name=asset_name,

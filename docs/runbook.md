@@ -493,3 +493,66 @@ python3 -m scripts.export_lynx_openapi --check
 git diff --check
 python3 -X pycache_prefix=/tmp/pm_pycache -m compileall src skill_api.py scripts/pm.py scripts/publish_daily_report.py
 ```
+
+## Futu native-float adjacent cost exception
+
+Futu position synchronization makes a single source decision before diffing.
+It may keep an existing cost only for an official `futu-openapi` observation
+whose original `average_cost` has exactly Python `float` type and is exactly
+one `math.nextafter` step above or below the old cost. Both costs must be finite
+and nonnegative; the old cost must round-trip through binary64 decimal text and
+have at most eight effective decimal places. The account, Futu broker, normalized
+identity, raw contract code, market/type, explicit valid currency, exact signed
+nonzero quantity and contract multiplier must agree. Missing holdings, changes
+or incompatible metadata keep the original exact path.
+
+All five actual `position_list_query` fields (`today_buy_qty`, `today_sell_qty`,
+`today_buy_val`, `today_sell_val`, `today_trd_val`) must be explicitly present,
+valid and individually zero. Missing/N/A, booleans, invalid/nonfinite numbers,
+nonzero activity, a reliable known cost-adjustment signal or a changed baseline
+prevents adoption. There is no invented SDK adjustment column or dependency on
+retired transaction tables. The application position contract can carry a known
+adjustment signal from a reliable caller; the official SDK adapter does not
+manufacture it. These activity fields do not prove complete cross-day trade or
+adjustment history; that remains a limitation of this narrow business exception.
+
+Original source observations and their payload hash are retained. Only the
+chosen target is used by diff, writes, reconciliation, final proof and later
+holdings captures. Source decisions are not repeated during readback. The
+existing local sync receipt records observed/adopted decimal text, reason,
+baseline and activity evidence with mode 0600; public results and messages only
+report the number of exceptions, without exposing their original cost digits.
+Dry-run keeps its no-write behavior. No tolerance or rounding is added to
+readback, quantity, multiplier or SQLite numeric limits.
+
+SQLite bulk holdings writes verify the entire final target set on the same
+connection before commit, including independent expected record IDs, identity,
+exact quantity/cost (including NULL) and multiplier. A later row's trigger cannot
+change an earlier target unnoticed. A failure confirmed to have rolled back
+reports `positions_transaction_rolled_back=true`, and stops later asset writes;
+this is a holdings-transaction claim, not a claim that receipt files were unwritten.
+Commit outcome errors, failures after commit, and Feishu fresh-readback failures
+remain potentially partial. Receipt persistence failure after financial writes
+also keeps the warning. All official final sync proofs check stock/ETF and option
+costs against the chosen targets, including unchanged and cleared holdings.
+
+New successful Futu receipts use `pm.futu_holdings_digest.v3`, binding canonical
+exact costs as well as the existing quantity/identity fields. Formal new NAV
+capture requires explicit v3 plus the existing same-batch, time and asset gates.
+Historical restore verification retains explicit v2, unversioned exact-quantity
+v2 and float-exact unversioned v1 semantics; these do not prove costs. Unknown
+versions are rejected. This exception does not authorize a sync, production
+upgrade, migration or NAV write.
+
+Final position proof uses an independent exact target for every managed diff,
+including unchanged existing zero rows absent from a complete source market.
+Only a source-zero target that originally had no row may remain absent. The
+proof collects all differing fields across the batch before rejecting the
+corresponding quantity/cost datasets; compatibility float displays do not
+short-circuit this check. Incomplete markets retain their original scope guards.
+
+Nonnegative costs are required by the adjacent-float business exception only.
+Outside that exception, the v0.2.38 source rules remain: finite negative option
+costs follow the original exact path, and zero positions clear cost to NULL.
+SQLite's existing nonnegative cost domain still rejects a negative nonzero cost;
+original invalid/nonfinite-source and nonzero-stock cost checks remain unchanged.
