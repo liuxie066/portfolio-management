@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.37 - 2026-12-18
+
+- Limit scheduled daily NAV and resume jobs to LX and SY. Daily jobs and business parity use `nav.accounts` (default `lx,sy`) while HB history remains available for queries, backup and recovery.
+- Scope shadow cash flows, FX and API comparisons to the selected accounts. Reject unresolved cross-boundary transfers, invalid NAV metrics and missing snapshot digests. Preserve full-storage integrity and cutover checks.
+
 ## 0.2.36 - 2026-12-18
 
 - Reduce repeated OpenD option history requests during dual-backend parity checks by sharing closing prices across HTTP and NAV calculations within each run. Preserve the first request failure even when overlapping contracts later succeed.
