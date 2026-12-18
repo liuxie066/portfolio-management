@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.39 - 2026-12-19
+
+- Keep the existing Futu cost when a native floating-point observation differs by exactly one step and all identity, precision, quantity, multiplier and activity checks pass. Record the decision locally and keep write verification exact.
+- Verify the entire SQLite holdings batch before commit and roll it back on mismatches. Report possible partial writes separately and check unchanged and cleared positions on final readback.
+- Include exact costs in v3 holdings receipts for new NAV captures. Preserve historical recovery and prevent older quality results from certifying current costs.
+
 ## 0.2.38 - 2026-12-18
 
 - Explain missing daily and annual P&L in business shadow comparisons when both successful trials prove the same history gap, market closure or absent prior-year baseline. Keep the missing values visible without substituting zero.
