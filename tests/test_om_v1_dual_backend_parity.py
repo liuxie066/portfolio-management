@@ -988,6 +988,56 @@ def _seed_complete_parity_env(
     return data_dir, effects_path, op_path, staging_sqlite, feishu_storage
 
 
+@pytest.mark.parametrize("reverse_source", [False, True])
+def test_cash_flow_order_through_http_and_strict_05_parity(tmp_path, monkeypatch, reverse_source):
+    import copy
+    from src.maintenance import sqlite_migration as migration
+
+    data, effects, operation, _, storage = _seed_complete_parity_env(tmp_path, monkeypatch)
+    tables = copy.deepcopy(storage.client.tables)
+    extra = copy.deepcopy(tables["cash_flow"][0])
+    extra["record_id"] = "aa_lx_same_day"
+    extra["fields"].update(amount="101", cny_amount="101",
+        dedup_key=_dedup("2026-01-10", "lx", "招行", "101", "CNY"))
+    tables["cash_flow"].append(extra)
+    tables["cash_flow"].sort(key=lambda row: row["record_id"], reverse=reverse_source)
+    storage = FeishuStorage(client=_ParityFeishuClient(tables))
+    store = CashFlowEffectStore(effects, data_dir=data)
+    calendar = BusinessCalendarService(holidays=())
+    CashFlowEffectService(storage=storage, store=store, calendar=calendar).scan(enqueue_receipts=False)
+    for effect in store.list_effects(latest_only=True):
+        if effect["effect_kind"] == "cash_flow" and effect["state"] != "applied":
+            store.update_effect(effect["effect_id"], state="applied", event_type="offline_order_seed")
+    path = tmp_path / "order.sqlite3"
+    import_feishu_to_sqlite(target_path=path, feishu_storage=storage, data_dir=data,
+        effects_db_path=effects, dry_run=False, confirm=True)
+    captured = {}
+    original = migration._validate_and_normalize_http_payload
+
+    def observe(payload, **kwargs):
+        if kwargs.get("path", "$") == "$" and isinstance(payload, dict) and payload.get("schema_version") == "portfolio.cash_flows.v1":
+            captured[kwargs["backend_name"]] = copy.deepcopy(payload)
+        return original(payload, **kwargs)
+
+    monkeypatch.setattr(migration, "_validate_and_normalize_http_payload", observe)
+    result = verify_l2_parity(feishu_storage=storage, sqlite_path=path, accounts=["lx"],
+        as_of_month="2026-01", data_dir=data, effects_db_path=effects, operation_db_path=operation,
+        price_fetcher=_FrozenPriceFetcher(), calendar=calendar,
+        existing_nav_date="2026-01-15", calculable_nav_date="2026-01-16")
+    assert result["route_summary"]["05_cash_flows"]["passed"], result["route_diffs"]
+    assert not any(d["case_id"] == "05_cash_flows" for d in result["route_diffs"])
+    assert set(captured) == {"feishu", "sqlite"}
+    expected_ids = ["aa_lx_same_day", "cf_lx_01", "cf_lx_02"]
+    for body in captured.values():
+        assert [row["record_id"] for row in body["records"]] == expected_ids
+        assert body["row_errors"] == [] and body["account"] == "lx"
+    normalized = [original(captured[name], backend_name=name) for name in ("feishu", "sqlite")]
+    assert normalized[0] == normalized[1]
+    reversed_body = copy.deepcopy(captured["sqlite"])
+    reversed_body["records"].reverse()
+    assert normalized[0] != original(reversed_body, backend_name="sqlite")
+
+
 def test_finding06_cli_full_parity_check_preserves_feishu_storage_through_l1_shadow_l2(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
