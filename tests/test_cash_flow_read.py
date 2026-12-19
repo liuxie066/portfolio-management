@@ -6,6 +6,9 @@ from fastapi.testclient import TestClient
 from src.app.cash_flow_read import read_cash_flows
 from src.domain.cash_flow_contracts import RawCashFlowRecord
 from src.service.http import create_app
+from tests.test_om_v1_dual_backend_parity import (
+    _strict_offline_guard as _strict_offline_guard,
+)
 
 
 FIELDS = dict(account="lx", broker="富途", currency="HKD", amount=-10000, flow_date="2026-11-26")
@@ -138,3 +141,32 @@ def test_nested_invalid_value_returns_json_row_error(currency):
     assert result.json()["row_errors"][0]["record_id"] == "bad"
     assert result.json()["freshness"]["trust_status"] == "partial"
     assert not fake.forbidden_calls
+
+
+@pytest.mark.parametrize("order", [(2, 1, 0), (1, 2, 0), (0, 2, 1)])
+def test_records_sort_by_beijing_date_then_id_without_changing_facts_or_errors(order):
+    import copy
+
+    rows = [
+        RawCashFlowRecord("a", {**FIELDS, "flow_date": "2026-11-25T18:00:00Z"}),
+        RawCashFlowRecord("z", {**FIELDS, "flow_date": "2026-11-26", "remark": "note"}),
+        RawCashFlowRecord("late", {**FIELDS, "flow_date": "2026-11-27"}),
+    ]
+    invalid = [
+        RawCashFlowRecord("bad", {**FIELDS, "broker": ""}),
+        RawCashFlowRecord("unknown", {**FIELDS, "account": ""}),
+        RawCashFlowRecord("direction", {**FIELDS, "flow_type": "DEPOSIT"}),
+        RawCashFlowRecord("foreign", {**FIELDS, "account": "sy", "broker": ""}),
+    ]
+    storage = Storage([rows[i] for i in order] + invalid)
+    before = copy.deepcopy([dict(r.raw_fields) for r in storage.rows])
+    expected = [read_cash_flows(Storage([row]), "lx")["records"][0] for row in rows]
+    errors = read_cash_flows(Storage(invalid), "lx")["row_errors"]
+    result = read_cash_flows(storage, "lx")
+    assert result["records"] == expected  # All fields and financial fingerprints, not only IDs.
+    assert [r["flow_date"] for r in result["records"]] == ["2026-11-26"] * 2 + ["2026-11-27"]
+    assert len(result["records"]) == 3
+    assert result["row_errors"] == errors and len(errors) == 3
+    assert result["account"] == "lx" and result["freshness"]["trust_status"] == "partial"
+    assert storage.calls == [{"require_complete": True}]
+    assert [r.raw_fields for r in storage.rows] == before

@@ -32,6 +32,7 @@ def read_cash_flows(storage, account):
         version = sha256(json.dumps(financial, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         records.append({**financial, "record_id": raw.record_id, "financial_version": version,
                         "flow_type": facts.expected_flow_type, "remark": facts.remark})
+    records.sort(key=lambda record: (record["flow_date"], record["record_id"]))
     now = datetime.now(timezone.utc).isoformat()
     return {"success": True, "schema_version": "portfolio.cash_flows.v1", "account": account,
             "source_identity": "pm.cash_flow", "complete": True, "records": records,
