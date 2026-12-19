@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.40 - 2026-12-19
+
+- Return cash flows from `GET /api/v1/cash-flows` in ascending Beijing business date order, then by record ID for the same day, so Feishu and SQLite return the same sequence.
+
 ## 0.2.39 - 2026-12-19
 
 - Keep the existing Futu cost when a native floating-point observation differs by exactly one step and all identity, precision, quantity, multiplier and activity checks pass. Record the decision locally and keep write verification exact.
