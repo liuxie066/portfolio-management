@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% block title %}Mino · 个人投资工作台{% endblock %}
+{% block page_id %}workspace{% endblock %}
+{% block body %}
+  <div class="workspace-app">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-inline">
+          <span class="brand-mark brand-mark-sm" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <rect x="2" y="2" width="5" height="5" rx="1.2" fill="currentColor"></rect>
+              <rect x="9" y="2" width="5" height="5" rx="1.2" fill="currentColor" opacity="0.65"></rect>
+              <rect x="2" y="9" width="5" height="5" rx="1.2" fill="currentColor" opacity="0.65"></rect>
+              <rect x="9" y="9" width="5" height="5" rx="1.2" fill="currentColor"></rect>
+            </svg>
+          </span>
+          <span class="brand-wordmark">Mino</span>
+        </div>
+        <span class="phase-pill">只读工作台外壳</span>
+      </div>
+
+      <div class="topbar-right">
+        <span class="user-pill" id="current-username">{{ account_user }}</span>
+        <button type="button" class="btn-secondary" id="workspace-theme-toggle">深色外观</button>
+        <button type="button" class="btn-secondary" id="open-password-btn">修改密码</button>
+        <button type="button" class="btn-secondary btn-danger-ghost" id="logout-btn">退出</button>
+      </div>
+    </header>
+
+    <main class="workspace-main">
+      <section class="shell-card" aria-labelledby="shell-title">
+        <div class="shell-card-head">
+          <span class="status-badge status-badge-up">
+            <span class="status-dot" aria-hidden="true"></span>
+            会话已验证
+          </span>
+          <span class="mono-tag">Phase 1</span>
+        </div>
+        <h1 class="shell-title" id="shell-title">欢迎进入 Mino 工作台</h1>
+        <p class="shell-desc">
+          当前已登录账号：<strong id="shell-user-name">{{ account_user }}</strong>。Web 安全与认证底座已就绪，组合业务页待接入。
+        </p>
+
+        <div class="shell-info-grid">
+          <div class="shell-info-item">
+            <div class="shell-info-label">当前阶段</div>
+            <div class="shell-info-value">Phase 1 · 认证与安全边界</div>
+            <div class="shell-info-sub">直连 CIDR 准入、同源校验、CSRF 与 scrypt-v1 会话生效中</div>
+          </div>
+          <div class="shell-info-item">
+            <div class="shell-info-label">后续计划</div>
+            <div class="shell-info-value">组合业务页待接入</div>
+            <div class="shell-info-sub">总览、持仓快照、现金流与历史净值视图将于 Phase 2 统一接入</div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="password-dialog" class="modal-dialog" aria-labelledby="pw-dialog-title">
+    <div class="modal-head">
+      <h2 class="modal-title" id="pw-dialog-title">修改登录密码</h2>
+      <button type="button" class="modal-close-btn" id="pw-close-btn" aria-label="关闭弹窗">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+    </div>
+
+    <p class="modal-sub">修改成功后将立即吊销全部设备会话，并跳转至登录页重新登录。</p>
+
+    <div id="pw-notice" class="notice-box notice-error" role="alert" hidden>
+      <span class="notice-dot" aria-hidden="true"></span>
+      <span id="pw-notice-text"></span>
+    </div>
+
+    <form id="password-form" method="post" novalidate>
+      <div class="field">
+        <label for="current-password">当前密码</label>
+        <input class="input" id="current-password" name="current_password" type="password" autocomplete="current-password" required>
+      </div>
+      <div class="field">
+        <label for="new-password">新密码</label>
+        <input class="input" id="new-password" name="new_password" type="password" autocomplete="new-password" required>
+      </div>
+      <div class="field">
+        <label for="confirm-password">确认新密码</label>
+        <input class="input" id="confirm-password" name="confirmation" type="password" autocomplete="new-password" required>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn-secondary" id="pw-cancel-btn">取消</button>
+        <button type="submit" class="btn-primary btn-inline" id="pw-submit-btn">确认修改</button>
+      </div>
+    </form>
+  </dialog>
+{% endblock %}

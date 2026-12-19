@@ -66,10 +66,25 @@ def test_runtime_archive_excludes_development_and_unknown_root_files(package, tm
     }
     assert {
         "scripts/migrate_feishu_to_sqlite.py",
+        "scripts/serve_web.py",
         "src/storage/sqlite/storage.py",
         "src/storage/sqlite/backup.py",
         "src/service/lynx_http.py",
         "src/service/auth.py",
+        "src/web/app.py",
+        "src/web/auth.py",
+        "src/web/config.py",
+        "src/web/network.py",
+        "src/web/templates/base.html",
+        "src/web/templates/login.html",
+        "src/web/templates/index.html",
+        "src/web/static/theme.css",
+        "src/web/static/site.css",
+        "src/web/static/site.js",
+        "src/web/static/favicon.svg",
+        "src/web/static/media/shore.mp4",
+        "src/web/static/media/shore-poster.jpg",
+        "src/web/static/media/LICENSE_SOURCE.md",
         "src/maintenance/sqlite_migration.py",
     } <= paths
     runtime = tmp_path / f"portfolio-management-{version}"

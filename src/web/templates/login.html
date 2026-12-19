@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}登录 · Mino{% endblock %}
+{% block page_id %}login{% endblock %}
+{% block body %}
+  <div class="login-bg" aria-hidden="true">
+    <img class="login-bg-poster" src="/static/media/shore-poster.jpg" alt="">
+    <video class="login-bg-video" id="bg-video" autoplay muted loop playsinline preload="auto" poster="/static/media/shore-poster.jpg">
+      <source id="bg-video-source" src="/static/media/shore.mp4" type="video/mp4">
+    </video>
+    <div class="login-bg-scrim"></div>
+  </div>
+
+  <main class="login-shell">
+    <section class="login-card" aria-labelledby="login-title">
+      <div class="brand-row">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <rect x="2" y="2" width="5" height="5" rx="1.2" fill="currentColor"></rect>
+            <rect x="9" y="2" width="5" height="5" rx="1.2" fill="currentColor" opacity="0.65"></rect>
+            <rect x="2" y="9" width="5" height="5" rx="1.2" fill="currentColor" opacity="0.65"></rect>
+            <rect x="9" y="9" width="5" height="5" rx="1.2" fill="currentColor"></rect>
+          </svg>
+        </span>
+        <h1 class="brand-name" id="login-title">Mino</h1>
+      </div>
+      <p class="login-sub">个人投资工作台 · 只读组合展示</p>
+
+      <div id="notice-area" class="notice-box notice-info" role="status" aria-live="polite" hidden>
+        <span class="notice-dot" aria-hidden="true"></span>
+        <span id="notice-text"></span>
+      </div>
+
+      <form id="login-form" method="post" action="/login" novalidate>
+        <div class="field">
+          <label for="username">用户名</label>
+          <div class="input-wrap">
+            <input class="input" id="username" name="username" type="text" autocomplete="username" value="user" required>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="password">密码</label>
+          <div class="input-wrap">
+            <input class="input input-pw" id="password" name="password" type="password" autocomplete="current-password" placeholder="请输入登录密码" required>
+            <button type="button" class="eye-btn" id="toggle-pw" aria-label="显示密码" aria-pressed="false" aria-controls="password">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z"></path>
+                <circle cx="12" cy="12" r="3"></circle>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <button type="submit" class="btn-primary" id="submit-btn">登 录</button>
+      </form>
+
+      <div class="login-foot">
+        <span>本地只读快照 · 12 小时会话</span>
+        <span class="mono-tag">scrypt-v1</span>
+      </div>
+    </section>
+  </main>
+{% endblock %}

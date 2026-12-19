@@ -3197,7 +3197,61 @@ def build_parser() -> argparse.ArgumentParser:
     upgrade = service_commands.add_parser("upgrade", help="preview or activate a prepared Linux release")
     upgrade.add_argument("arguments", nargs=argparse.REMAINDER)
 
+    p_web = sp.add_parser("web", help="Mino Web management commands")
+    web_sub = p_web.add_subparsers(dest="web_cmd", required=True)
+    p_web_auth = web_sub.add_parser("auth", help="manage Mino Web authentication credentials")
+    web_auth_sub = p_web_auth.add_subparsers(dest="web_auth_cmd", required=True)
+    p_web_auth_init = web_auth_sub.add_parser("init", help="initialize Mino Web login account in auth.sqlite3")
+    p_web_auth_init.add_argument("--username", default="user", help="login username (default: user)")
+    p_web_auth_init.add_argument("--state-dir", default=None, help="override web state directory")
+    p_web_auth_init.add_argument("--config", default=None, help="optional config.yaml path")
+    p_web_auth_init.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
+    p_web_auth_init.set_defaults(func=cmd_web_auth_init)
+
     return p
+
+
+def cmd_web_auth_init(args) -> int:
+    """Interactively initialize Mino Web credentials without importing heavy PM modules."""
+    import getpass
+
+    from src.web.auth import AuthStore
+    from src.web.config import load_web_settings
+
+    as_json = bool(getattr(args, "json", False))
+    try:
+        config_arg = Path(args.config).expanduser() if getattr(args, "config", None) else None
+        env = dict(os.environ)
+        if getattr(args, "state_dir", None):
+            env["PM_WEB_STATE_DIR"] = str(args.state_dir)
+        settings = load_web_settings(config_arg, environ=env, repo_root=REPO_ROOT)
+        auth_path = settings.auth_db_path
+
+        password = getpass.getpass("设置初始密码：")
+        confirmation = getpass.getpass("再次输入密码：")
+        if password != confirmation:
+            raise ValueError("两次输入的密码不一致")
+
+        AuthStore.initialize(auth_path, password, username=args.username)
+    except Exception as exc:
+        if as_json:
+            _dump({"success": False, "error": str(exc)}, True)
+        else:
+            print(f"初始化失败: {exc}", file=sys.stderr)
+        return 1
+
+    if as_json:
+        _dump(
+            {
+                "success": True,
+                "username": args.username,
+                "auth_db_path": str(auth_path),
+            },
+            True,
+        )
+    else:
+        print(f"账号 {args.username} 已初始化；密码以 scrypt-v1 加盐哈希保存。")
+    return 0
 
 
 def main(argv=None) -> int:

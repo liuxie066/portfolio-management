@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+{% if include_workspace_context and csrf %}<meta name="csrf-token" content="{{ csrf }}">
+{% endif %}{% if include_workspace_context and default_account %}<meta name="pm-default-account" content="{{ default_account }}">
+{% endif %}{% if include_workspace_context and visible_accounts %}<meta name="pm-visible-accounts" content="{{ visible_accounts | join(',') }}">
+{% endif %}<title>{% block title %}Mino{% endblock %}</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<link rel="stylesheet" href="/static/theme.css">
+<link rel="stylesheet" href="/static/site.css">
+<script src="/static/site.js"></script>
+</head>
+<body data-page="{% block page_id %}{% endblock %}"{% if include_workspace_context and account_user %} data-username="{{ account_user }}"{% endif %}>
+{% block body %}{% endblock %}
+</body>
+</html>
