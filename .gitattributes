@@ -18,6 +18,7 @@
 /scripts/portfolio_scheduled_job.sh -export-ignore
 /scripts/publish_daily_report.py -export-ignore
 /scripts/serve.py -export-ignore
+/scripts/serve_web.py -export-ignore
 /scripts/service.py -export-ignore
 /scripts/start_public_server.sh -export-ignore
 

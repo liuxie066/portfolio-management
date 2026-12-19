@@ -1,0 +1,150 @@
+/* Mino Stripe Dashboard Light/Dark Design Tokens & Base Reset */
+:root {
+  --bg: #F7F9FC;
+  --surface: #FFFFFF;
+  --surface-subtle: #F3F6FA;
+  --surface-hover: #F7F9FC;
+  --text: #1A2C44;
+  --text-2: #3C4257;
+  --muted: #697386;
+  --border: #E3E8EE;
+  --border-subtle: #EDF1F7;
+  --accent: #635BFF;
+  --accent-hover: #5249F5;
+  --accent-soft: rgba(99, 91, 255, 0.09);
+  --up: #0E8A56;
+  --up-soft: rgba(14, 138, 86, 0.10);
+  --down: #DF1B41;
+  --down-soft: rgba(223, 27, 65, 0.09);
+  --warn: #B25E09;
+  --warn-soft: rgba(178, 94, 9, 0.10);
+  --warn-row: rgba(178, 94, 9, 0.04);
+  --purple: #7C3AED;
+  --purple-soft: rgba(124, 58, 237, 0.11);
+  --backdrop: rgba(15, 23, 42, 0.36);
+  --shadow-card: 0 1px 2px rgba(26, 44, 68, 0.06), 0 0 0 1px rgba(26, 44, 68, 0.04);
+  --shadow-pop: 0 12px 28px rgba(26, 44, 68, 0.14), 0 2px 6px rgba(26, 44, 68, 0.06);
+
+  /* Login ambient & frosted glass tokens */
+  --login-bg-fallback: linear-gradient(160deg, #1E3E4E 0%, #274D60 48%, #162B38 100%);
+  --login-scrim: radial-gradient(circle at 50% 42%, rgba(12, 28, 42, 0.14) 0%, rgba(9, 22, 34, 0.44) 100%);
+  --login-card-bg: rgba(255, 255, 255, 0.84);
+  --login-card-border: rgba(255, 255, 255, 0.68);
+  --login-card-shadow: 0 24px 60px rgba(7, 20, 34, 0.30), 0 4px 14px rgba(7, 20, 34, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.78);
+  --login-input-bg: rgba(255, 255, 255, 0.88);
+  --login-muted: #5C677A;
+  --login-border: rgba(26, 44, 68, 0.14);
+  --login-border-subtle: rgba(26, 44, 68, 0.10);
+
+  --radius-card: 8px;
+  --radius-login-card: 12px;
+  --radius-ctl: 6px;
+  --radius-login-ctl: 7px;
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0A101C;
+    --surface: #121B2B;
+    --surface-subtle: #182336;
+    --surface-hover: #1C2940;
+    --text: #F0F4F9;
+    --text-2: #C7D3E3;
+    --muted: #8A99B0;
+    --border: #24324A;
+    --border-subtle: #1D293D;
+    --accent: #7A73FF;
+    --accent-hover: #8E88FF;
+    --accent-soft: rgba(122, 115, 255, 0.16);
+    --up: #30D18A;
+    --up-soft: rgba(48, 209, 138, 0.14);
+    --down: #FF6B81;
+    --down-soft: rgba(255, 107, 129, 0.14);
+    --warn: #F5B74F;
+    --warn-soft: rgba(245, 183, 79, 0.14);
+    --warn-row: rgba(245, 183, 79, 0.07);
+    --purple: #A78BFA;
+    --purple-soft: rgba(167, 139, 250, 0.16);
+    --backdrop: rgba(2, 6, 14, 0.62);
+    --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(255, 255, 255, 0.05);
+    --shadow-pop: 0 16px 36px rgba(0, 0, 0, 0.55);
+
+    --login-bg-fallback: linear-gradient(160deg, #091521 0%, #102536 48%, #071019 100%);
+    --login-scrim: radial-gradient(circle at 50% 42%, rgba(5, 12, 22, 0.28) 0%, rgba(4, 10, 18, 0.66) 100%);
+    --login-card-bg: rgba(14, 22, 36, 0.76);
+    --login-card-border: rgba(255, 255, 255, 0.13);
+    --login-card-shadow: 0 28px 68px rgba(0, 0, 0, 0.56), 0 4px 16px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.09);
+    --login-input-bg: rgba(10, 17, 29, 0.72);
+    --login-muted: #93A3BA;
+    --login-border: rgba(255, 255, 255, 0.14);
+    --login-border-subtle: rgba(255, 255, 255, 0.09);
+  }
+}
+
+:root[data-theme="dark"] {
+  --bg: #0A101C;
+  --surface: #121B2B;
+  --surface-subtle: #182336;
+  --surface-hover: #1C2940;
+  --text: #F0F4F9;
+  --text-2: #C7D3E3;
+  --muted: #8A99B0;
+  --border: #24324A;
+  --border-subtle: #1D293D;
+  --accent: #7A73FF;
+  --accent-hover: #8E88FF;
+  --accent-soft: rgba(122, 115, 255, 0.16);
+  --up: #30D18A;
+  --up-soft: rgba(48, 209, 138, 0.14);
+  --down: #FF6B81;
+  --down-soft: rgba(255, 107, 129, 0.14);
+  --warn: #F5B74F;
+  --warn-soft: rgba(245, 183, 79, 0.14);
+  --warn-row: rgba(245, 183, 79, 0.07);
+  --purple: #A78BFA;
+  --purple-soft: rgba(167, 139, 250, 0.16);
+  --backdrop: rgba(2, 6, 14, 0.62);
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(255, 255, 255, 0.05);
+  --shadow-pop: 0 16px 36px rgba(0, 0, 0, 0.55);
+
+  --login-bg-fallback: linear-gradient(160deg, #091521 0%, #102536 48%, #071019 100%);
+  --login-scrim: radial-gradient(circle at 50% 42%, rgba(5, 12, 22, 0.28) 0%, rgba(4, 10, 18, 0.66) 100%);
+  --login-card-bg: rgba(14, 22, 36, 0.76);
+  --login-card-border: rgba(255, 255, 255, 0.13);
+  --login-card-shadow: 0 28px 68px rgba(0, 0, 0, 0.56), 0 4px 16px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  --login-input-bg: rgba(10, 17, 29, 0.72);
+  --login-muted: #93A3BA;
+  --login-border: rgba(255, 255, 255, 0.14);
+  --login-border-subtle: rgba(255, 255, 255, 0.09);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+body[data-page="login"] {
+  background: #142B38;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+button,
+input {
+  font-family: inherit;
+}
